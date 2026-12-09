@@ -192,7 +192,7 @@ untouched (they flag simultaneity, not value evidence).
     "9": {"type": "wire", "observed_values": ["False", "True"],
           "observed_strengths": [0, 15], "holes": []},   // strengths = info only
     "4": {"type": "torch", "locs": [[116,8,111]], "status": "observed",
-          "missing_coverage": false, "tp_command": null,
+          "missing_coverage": false, "tp_command": "/tp 116.5 8.5 111.5",
           "observed_values": ["False", "True"], "value_ticks": {...},
           // provenance: which tick(s) proved each hit edge
           "edges_hit": [[false, true], [true, false]],

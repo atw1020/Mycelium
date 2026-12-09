@@ -80,7 +80,8 @@ def test_merge_union():
     assert c9["observed_values"] == ["False", "True"], c9["observed_values"]
     assert c9["holes"] == [], c9["holes"]
     assert c9["missing_coverage"] is False
-    assert c9["tp_command"] is None
+    # tp is unconditional now: a debugging aid even when fully covered
+    assert c9["tp_command"] == "/tp @s 115.5 8.5 111.5"
     assert c9["observed_strengths"] == [0, 15]
     assert sorted(c9["value_ticks"]) == ["replayA:3", "replayB:2"], c9["value_ticks"]
     assert m["meta"]["merged"] is True
@@ -236,6 +237,47 @@ def test_merge_alignment_gating():
     assert c9["holes"] == []
     assert m5["summary"]["toggle_coverage"] == "2/2"
     print("ok test_merge_alignment_gating")
+
+
+def test_merge_toggle_edges_and_tp():
+    """Toggle-edge union, per-edge provenance, and unconditional tp in merged
+    reports: hits union across trusted sources with label-prefixed ticks;
+    drifted sources contribute nothing; tp_command survives regardless of
+    coverage."""
+    def edge_wire(vals, hits, detail, ticks):
+        c = wire(vals, ticks=ticks)
+        c["edges_expected"] = [[False, True], [True, False]]
+        c["edges_hit"] = hits
+        c["edges_hit_detail"] = detail
+        return c
+
+    ra = make_report(replay="A", components={"9": edge_wire(
+        ["False", "True"], [[True, False]],
+        [{"edge": [True, False], "ticks": [6]}], {-1: ["True"], 6: ["False"]})})
+    rb = make_report(replay="B", components={"9": edge_wire(
+        ["False", "True"], [[False, True]],
+        [{"edge": [False, True], "ticks": [9]}], {9: ["True"]})})
+    m = merge_reports(ra, rb)
+    c9 = m["components"]["9"]
+    # disjoint hits union; provenance keeps which replay proved which edge
+    assert c9["edges_hit"] == [[False, True], [True, False]], c9["edges_hit"]
+    detail = {tuple(d["edge"]): d["ticks"] for d in c9["edges_hit_detail"]}
+    assert detail[(True, False)] == ["A:6"], detail
+    assert detail[(False, True)] == ["B:9"], detail
+    assert set(c9["value_ticks"]) == {"A:-1", "A:6", "B:9"}
+    # tp is unconditional in merged reports too
+    assert c9["tp_command"] == "/tp @s 115.5 8.5 111.5", c9["tp_command"]
+    # a drifted (unobserved) source contributes no edge evidence or provenance
+    rb_stale = make_report(replay="B", components={"9": edge_wire(
+        ["False"], [], [], {5: ["False"]})})
+    rb_stale["components"]["9"]["status"] = "unobserved"
+    m2 = merge_reports(ra, rb_stale)
+    c9b = m2["components"]["9"]
+    assert c9b["edges_hit"] == [[True, False]], c9b["edges_hit"]
+    assert [d["ticks"] for d in c9b["edges_hit_detail"]] == [["A:6"]]
+    assert c9b["stale_from"][0]["source"] == "B"
+    assert c9b["tp_command"] == "/tp @s 115.5 8.5 111.5"
+    print("ok test_merge_toggle_edges_and_tp")
 
 
 def test_merge_ril_lineage():

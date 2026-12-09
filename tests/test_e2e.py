@@ -525,8 +525,16 @@ def main():
         # @redpiler_dump circuit -> auto tp style is mchprs (bare coordinates)
         assert rep0["tp_command"] == "/tp 114.5 8.5 107.5", rep0["tp_command"]
         assert wire["tp_command"] == "/tp 115.5 8.5 111.5"  # 0->15 edge missing
-        assert lever["tp_command"] is None  # all edges covered
-        assert and_torch["tp_command"] is None
+        # TP commands are unconditional: every component with a Loc is
+        # teleportable, covered or not (debugging aid, not a TODO marker)
+        for cname, comp in report["components"].items():
+            if comp["locs"]:
+                x, y, z = comp["locs"][0]
+                assert comp["tp_command"] == (
+                    f"/tp {x + 0.5:.1f} {y + 0.5:.1f} {z + 0.5:.1f}"), \
+                    (cname, comp["tp_command"])
+            else:
+                assert comp["tp_command"] is None, (cname, comp)
         assert expr["expr:4"]["tp_command"] == "/tp 116.5 8.5 111.5"
         # observed nodes contribute their ladder edges (6 observed x 2 = 12)
         # and the 4 unobserved nodes stay in the denominator with their full

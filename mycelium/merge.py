@@ -149,6 +149,18 @@ def _merge_components(comp_a, comp_b, la, lb):
             for e in side.get("edges_hit") or []:
                 hit_edges.add(tuple(e))
         edge_holes = expected_edges - hit_edges
+        # per-edge provenance survives the merge: ticks are label-prefixed
+        # (same convention as value_ticks) so "which tick proved this edge"
+        # stays auditable against the originating replay
+        detail = {}
+        for _label, side in ok_sides:
+            for d in side.get("edges_hit_detail") or []:
+                e = tuple(d.get("edge") or ())
+                ticks = detail.setdefault(e, [])
+                for t in d.get("ticks") or []:
+                    tk = t if ":" in str(t) else f"{_label}:{t}"
+                    if tk not in ticks:
+                        ticks.append(tk)
 
         merged = {
             "type": ctype,
@@ -158,6 +170,10 @@ def _merge_components(comp_a, comp_b, la, lb):
             "value_ticks": value_ticks,
             "edges_expected": [list(e) for e in sorted(expected_edges, key=str)],
             "edges_hit": [list(e) for e in sorted(hit_edges, key=str)],
+            "edges_hit_detail": [
+                {"edge": list(e), "ticks": sorted(t, key=str)}
+                for e, t in sorted(detail.items(), key=lambda kv: str(kv[0]))
+            ],
             "edge_holes": [list(e) for e in sorted(edge_holes, key=str)],
             "holes": [],
             "updated_from": [label for label, _side in ok_sides],
@@ -180,7 +196,13 @@ def _merge_components(comp_a, comp_b, la, lb):
         missing = bool(locs) and (bool(merged["holes"]) or bool(edge_holes)
                                   or status != "observed")
         merged["missing_coverage"] = missing
-        merged["tp_command"] = tp_command(locs) if missing else None
+        # unconditional teleport aid; prefer a source's syntax-aware command
+        # (mchprs bare coords vs vanilla @s) so merged reports keep the
+        # style of the replays they came from, else compute from locs
+        merged["tp_command"] = next(
+            (side.get("tp_command") for _label, side in sides
+             if side.get("tp_command")),
+            tp_command(locs))
         out[name] = merged
     return out
 

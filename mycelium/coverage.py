@@ -918,7 +918,9 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
                      "position(s) than the RIL implies; events there were not "
                      "counted as coverage") if divergent else None,
             "missing_coverage": missing_coverage,
-            "tp_command": tp_command(comp.locs, style) if missing_coverage else None,
+            # unconditional: /tp is a debugging aid for ANY component,
+            # covered or not (None only when the RIL entry carries no Loc)
+            "tp_command": tp_command(comp.locs, style),
             "observed_values": sorted((str(v) for v in
                                        {_projected_value(comp, v) for v in values}
                                        )) if has_universe else [],
