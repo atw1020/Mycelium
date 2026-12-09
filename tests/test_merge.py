@@ -250,11 +250,25 @@ def test_merge_ril_lineage():
                               ril_sha="b" * 16)
     m = merge_reports(ra, rb_same)
     assert m["components"]["9"]["observed_values"] == ["False", "True"]
+    # the merged report must keep the lineage stamp, or a later merge of it
+    # would silently skip the guard (regression: stamp was dropped once)
+    assert m["meta"]["ril_sha"] == "a" * 16
     try:
         merge_reports(ra, rb_redesign)
         raise AssertionError("cross-revision merge must be rejected")
     except ValueError as exc:
         assert "different RIL revisions" in str(exc), exc
+    # and the guard must still fire one generation later, on the merged output
+    try:
+        merge_reports(m, rb_redesign)
+        raise AssertionError("merged-report cross-revision merge must be rejected")
+    except ValueError as exc:
+        assert "different RIL revisions" in str(exc), exc
+    # a one-sided stamp is inherited so the next merge stays checkable
+    rb_unstamped = make_report(replay="B", components={"9": wire(["False"])})
+    m2 = merge_reports(make_report(replay="A", components={"9": wire(["True"])},
+                                   ril_sha="a" * 16), rb_unstamped)
+    assert m2["meta"]["ril_sha"] == "a" * 16
     # unstamped reports (legacy/hand-written) skip the check
     merge_reports(make_report(replay="A", components={"9": wire(["True"])}),
                   rb_redesign)

@@ -446,6 +446,11 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
             "backend": ma.get("backend") or mb.get("backend"),
             "nodes": len(comps),
             "merged": True,
+            # carry the lineage stamp forward: a merged report must stay
+            # checkable against future merges, or the guard is bypassed one
+            # generation in (sha_a == sha_b is guaranteed by the check above;
+            # a single-sided stamp is inherited so the next merge is checked)
+            **({"ril_sha": sha_a or sha_b} if (sha_a or sha_b) else {}),
             "sources": [
                 _source_entry(la, origin_a, a),
                 _source_entry(lb, origin_b, b),
