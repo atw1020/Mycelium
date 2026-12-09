@@ -280,6 +280,98 @@ def test_merge_toggle_edges_and_tp():
     print("ok test_merge_toggle_edges_and_tp")
 
 
+def test_merge_expr_quiescent_node():
+    """A QUIESCENT target node (unobserved, no type mismatch -- it simply
+    never changed state, so it emitted no packets) must not gate
+    driver-sampled expression/order evidence: a merged report must never
+    score below its sources. Positive drift at the node (type mismatch) or
+    unverified drivers still gates."""
+    def comp(status="observed", mismatch=None):
+        c = wire(["True"], [15], {1: ["True"]}, status=status)
+        if mismatch:
+            c["block_mismatches"] = mismatch
+        return c
+
+    pe = {"id": "expr:2", "node": "2", "inputs": ["4", "7"],
+          "cases_expected": EXPECTED_CASES, "cases_hit": EXPECTED_CASES,
+          "cases_missing": [], "covered": True,
+          "observed_vectors": EXPECTED_CASES, "tp_command": None}
+    po = {"id": "order:2", "node": "2", "drivers": ["4", "7"],
+          "possible_orders": 2, "covered": True, "order": "intra-tick-unknown",
+          "simultaneous_driver_ticks": [4],
+          "events": [{"tick": 4, "simultaneous_drivers": ["4", "7"],
+                      "target_changed_same_tick": True}],
+          "tp_command": None, "note": "x"}
+
+    # source A: node 2 AND its drivers quiescent -> no evidence possible
+    ra = make_report(replay="A", components={
+        "2": comp("unobserved"), "4": comp("unobserved"),
+        "7": comp("unobserved")},
+        expr=[dict(pe, cases_hit=[], cases_missing=EXPECTED_CASES,
+                   covered=False, observed_vectors=[])], order=[])
+    # source B: node 2 quiescent but BOTH DRIVERS observed -> sound evidence
+    rb = make_report(replay="B", components={
+        "2": comp("unobserved"), "4": comp(), "7": comp()},
+        expr=[dict(pe)], order=[dict(po)])
+    m = merge_reports(ra, rb)
+    p = m["expression_cover_points"][0]
+    assert p["cases_hit"] == EXPECTED_CASES, p
+    assert p["covered"] is True, p  # B's evidence survives the quiescent node
+    q = m["update_order_points"][0]
+    assert q["covered"] is True and q["events"], q
+
+    # positive drift at the merge node still disqualifies the source
+    rb2 = make_report(replay="B", components={
+        "2": comp(mismatch={"[115, 8, 111]": "minecraft:lamp"}),
+        "4": comp(), "7": comp()}, expr=[dict(pe)], order=[dict(po)])
+    m2 = merge_reports(ra, rb2)
+    p2 = m2["expression_cover_points"][0]
+    assert p2["cases_hit"] == [] and p2["covered"] is False, p2
+    q2 = m2["update_order_points"][0]
+    assert q2["covered"] is False and q2["events"] == [], q2
+
+    # an unverified (drifted) DRIVER taints the point even with an aligned node
+    rb3 = make_report(replay="B", components={
+        "2": comp(), "4": comp("unobserved"),
+        "7": comp(mismatch={"[116, 8, 112]": "minecraft:lamp"})},
+        expr=[dict(pe)], order=[])
+    m3 = merge_reports(ra, rb3)
+    p3 = m3["expression_cover_points"][0]
+    assert p3["cases_hit"] == [] and p3["covered"] is False, p3
+    print("ok test_merge_expr_quiescent_node")
+
+
+def test_merge_chain_lineage():
+    """Folding N replays keeps every source in the lineage: meta.sources
+    accumulates, updated_from/stale_from carry per-source labels instead of
+    flattening into the current fold's wrapper label."""
+    ra = make_report(replay="R1", components={"9": wire(["True"], ticks={1: ["True"]})})
+    rb = make_report(replay="R2", components={"9": wire(["False"], ticks={2: ["False"]})})
+    rc = make_report(replay="R3", components={"9": wire(["True"], ticks={3: ["True"]})})
+    m2 = merge_reports(merge_reports(ra, rb), rc)
+    assert [s["label"] for s in m2["meta"]["sources"]] == ["R1", "R2", "R3"], \
+        m2["meta"]["sources"]
+    c9 = m2["components"]["9"]
+    assert c9["updated_from"] == ["R1", "R2", "R3"], c9["updated_from"]
+    assert set(c9["value_ticks"]) == {"R1:1", "R2:2", "R3:3"}, c9["value_ticks"]
+    # a stale third source lands in stale_from under its own label, and the
+    # trusted sources' provenance survives
+    rc_stale = make_report(replay="R3",
+                           components={"9": wire(["True"], ticks={3: ["True"]},
+                                                 status="unobserved")})
+    m3 = merge_reports(merge_reports(ra, rb), rc_stale)
+    c9b = m3["components"]["9"]
+    assert c9b["updated_from"] == ["R1", "R2"], c9b["updated_from"]
+    assert [s["source"] for s in c9b["stale_from"]] == ["R3"], c9b["stale_from"]
+    assert [s["label"] for s in m3["meta"]["sources"]] == ["R1", "R2", "R3"]
+    # alignment warnings survive the fold instead of vanishing
+    ra_warn = make_report(replay="R1", components={"9": wire(["True"], ticks={1: ["True"]})})
+    ra_warn["summary"]["partial_alignment_note"] = "only 6/13 positions match"
+    m4 = merge_reports(ra_warn, rb)
+    assert m4["summary"].get("partial_alignment_note") == "only 6/13 positions match"
+    print("ok test_merge_chain_lineage")
+
+
 def test_merge_ril_lineage():
     """Merges refuse to cross RIL revisions: MCHPRS names every dump
     'redpiler_dump', so the RIL fingerprint is the only reliable design
@@ -337,11 +429,45 @@ def test_merge_cli():
     print("ok test_merge_cli")
 
 
+def test_report_multi_replay_cli():
+    """--replay is repeatable: each replay is scored against the RIL and
+    folded into one report with full source lineage; folding the same
+    replay twice is idempotent for coverage numbers."""
+    from mycelium.cli import main as cli_main
+    data = Path(__file__).parent / "data"
+    replay = data / "and_gate_replay.zip"
+    ril = data / "and_gate.ril"
+    table = Path(__file__).parent.parent / "mycelium" / "data" / "blocks_1_21_8.json"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        single, multi = tmp / "single.json", tmp / "multi.json"
+        base = ["mycelium", "report", "--ril", str(ril), "--blockdata", str(table)]
+        sys.argv = base + ["--replay", str(replay), "--out", str(single)]
+        cli_main()
+        sys.argv = base + ["--replay", str(replay), "--replay", str(replay),
+                           "--out", str(multi)]
+        cli_main()
+        d1 = json.loads(single.read_text())
+        d2 = json.loads(multi.read_text())
+        assert "sources" not in d2["meta"] or d1["meta"].get("merged") is not True
+        assert d2["meta"]["merged"] is True
+        labels = [s["label"] for s in d2["meta"]["sources"]]
+        assert len(labels) == 2 and labels[0] != labels[1], labels
+        # same replay twice: evidence union is idempotent
+        assert d2["summary"]["toggle_coverage"] == d1["summary"]["toggle_coverage"], \
+            (d1["summary"]["toggle_coverage"], d2["summary"]["toggle_coverage"])
+        assert d2["decode_stats"]["packet_ok"] == 2 * d1["decode_stats"]["packet_ok"]
+    print("ok test_report_multi_replay_cli")
+
+
 def main():
     test_merge_union()
     test_merge_alignment_gating()
+    test_merge_expr_quiescent_node()
+    test_merge_chain_lineage()
     test_merge_ril_lineage()
     test_merge_cli()
+    test_report_multi_replay_cli()
     return 0
 
 

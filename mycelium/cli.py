@@ -18,7 +18,6 @@ def cmd_report(args):
     circuits = parse_ril(ril_text)
     circuit = pick_circuit(circuits, args.circuit)
     table = json.loads(Path(args.blockdata).read_text())
-    meta, total_ticks, events = load_replay(args.replay)
 
     # --settle-guard: auto (RIL-derived K, default) | off | integer override
     settle_guard = args.settle_guard
@@ -30,66 +29,90 @@ def cmd_report(args):
                 "[mycelium] --settle-guard expects 'auto', 'off', or an "
                 f"integer K, got {args.settle_guard!r}")
 
-    # --clock-sync: scan the stream for set_time packets up front; an empty
-    # result means the replay carries no recognizable clock events and the
-    # filter stays inactive (the settle guard still applies)
-    clock_ticks = None
-    if args.clock_sync:
-        clock_ticks = scan_clock_ticks(events, table)
-        if not clock_ticks:
-            print("[mycelium] WARNING: --clock-sync requested but the replay "
-                  "contains no recognizable set_time packets (body-only "
-                  "recordings hide them); clock sync is inactive")
-
     # map RIL component positions to their acceptable block types so the
     # timeline can flag genuine stream/world type divergences (wall torches
     # are alias-equivalent to torches and no longer flagged)
     from .coverage import ril_expected_types
-    tl = WorldTimeline(table, ril_expected_types(circuit))
     block_ids = {PACKET_BLOCK_UPDATE, PACKET_SECTION_BLOCKS_UPDATE,
                  PACKET_BLOCK_ENTITY_DATA}
     known_ids = set(table.get("packet_ids", {}).values())
-    for tick, kind, payload in events:
-        if kind != "packet":
-            continue
-        # Packets for block-irrelevant types (entity motion, time, sound, ...)
-        # are skipped, not counted as decode failures.
-        try:
-            pid, _ = read_varint(payload, 0)
-        except ValueError:
-            pid = None
-        if pid in known_ids and pid not in block_ids:
-            tl.decode_skipped += 1
-            continue
-        try:
-            changes = decode_packet(payload, table, args.packet_ids, args.section_layout)
-            tl.decode_ok += 1
-            tl.apply(tick, changes)
-        except ValueError:
-            tl.decode_fail += 1
 
-    report = build_report(circuit, tl, total_ticks, tp_style=args.tp_style,
-                          clock_ticks=clock_ticks, settle_guard=settle_guard)
-    # lineage stamp: merges refuse to cross RIL revisions (see merge.py)
-    report["meta"]["ril_sha"] = ril_fingerprint(ril_text)
-    if meta:
-        report["meta"]["replay"] = {
-            "name": meta.get("name"),
-            # Flashback zip metadata.json uses snake_case; extracted dirs /
-            # older exports use camelCase -- accept both.
-            "protocol_version": meta.get("protocol_version",
-                                         meta.get("protocolVersion")),
-            "data_version": meta.get("data_version",
-                                     meta.get("dataVersion")),
-        }
+    # --replay is repeatable: score each replay against the RIL and fold the
+    # reports together, so one command accumulates a whole regression run
+    report = None
+    tl = None
+    for replay_path in args.replay:
+        meta, total_ticks, events = load_replay(replay_path)
+
+        # --clock-sync: scan the stream for set_time packets up front; an
+        # empty result means the replay carries no recognizable clock events
+        # and the filter stays inactive (the settle guard still applies)
+        clock_ticks = None
+        if args.clock_sync:
+            clock_ticks = scan_clock_ticks(events, table)
+            if not clock_ticks:
+                print(f"[mycelium] WARNING: --clock-sync requested but "
+                      f"{replay_path} contains no recognizable set_time "
+                      "packets (body-only recordings hide them); clock sync "
+                      "is inactive for this replay")
+
+        tl = WorldTimeline(table, ril_expected_types(circuit))
+        for tick, kind, payload in events:
+            if kind != "packet":
+                continue
+            # Packets for block-irrelevant types (entity motion, time,
+            # sound, ...) are skipped, not counted as decode failures.
+            try:
+                pid, _ = read_varint(payload, 0)
+            except ValueError:
+                pid = None
+            if pid in known_ids and pid not in block_ids:
+                tl.decode_skipped += 1
+                continue
+            try:
+                changes = decode_packet(payload, table, args.packet_ids,
+                                        args.section_layout)
+                tl.decode_ok += 1
+                tl.apply(tick, changes)
+            except ValueError:
+                tl.decode_fail += 1
+
+        rep = build_report(circuit, tl, total_ticks, tp_style=args.tp_style,
+                           clock_ticks=clock_ticks, settle_guard=settle_guard)
+        # lineage stamp: merges refuse to cross RIL revisions (see merge.py)
+        rep["meta"]["ril_sha"] = ril_fingerprint(ril_text)
+        if meta:
+            rep["meta"]["replay"] = {
+                "name": meta.get("name"),
+                # Flashback zip metadata.json uses snake_case; extracted
+                # dirs / older exports use camelCase -- accept both.
+                "protocol_version": meta.get("protocol_version",
+                                             meta.get("protocolVersion")),
+                "data_version": meta.get("data_version",
+                                         meta.get("dataVersion")),
+            }
+        if report is None:
+            report = rep
+            continue
+        try:
+            report = merge_reports(
+                report, rep,
+                label_b=source_label(rep, Path(replay_path).name),
+                origin_b=replay_path,
+            )
+        except ValueError as exc:
+            raise SystemExit(
+                f"[mycelium] folding {replay_path} into the report failed: "
+                f"{exc}")
+
     if args.into:
         into_path = Path(args.into)
         existing = json.loads(into_path.read_text())
         try:
             report = merge_reports(
                 existing, report,
-                label_b=Path(args.replay).name,
-                origin_a=str(into_path), origin_b=str(Path(args.replay)),
+                label_b=source_label(report, Path(args.replay[-1]).name),
+                origin_a=str(into_path), origin_b=args.replay[-1],
             )
         except ValueError as exc:
             raise SystemExit(f"[mycelium] merge into {args.into} failed: {exc}")
@@ -98,7 +121,7 @@ def cmd_report(args):
         out = Path(args.out) if args.out else Path("report.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2))
-    if args.into:
+    if args.into or len(args.replay) > 1:
         labels = ", ".join(s["label"] for s in report["meta"]["sources"])
         print(f"[mycelium] merged coverage from {len(report['meta']['sources'])} "
               f"sources ({labels})")
@@ -124,7 +147,7 @@ def cmd_report(args):
     print(f"  packet decode:   {d['packet_ok']} ok, {d['packet_failures']} failed, "
           f"{d.get('non_block_skipped', 0)} non-block skipped, "
           f"{d['unknown_block_states']} unknown states")
-    if tl.decode_fail:
+    if d["packet_failures"]:
         print("  hint: try --packet-ids no, or --section-layout shift12 / shift32")
     if s.get("position_alignment_warning"):
         print(f"  WARNING: {s['position_alignment_warning']}")
@@ -189,7 +212,9 @@ def main():
 
     r = sub.add_parser("report", help="generate coverage report from RIL + replay")
     r.add_argument("--ril", required=True)
-    r.add_argument("--replay", required=True)
+    r.add_argument("--replay", required=True, action="append",
+                   help="replay zip; repeat the flag to score several "
+                        "replays and fold them into one report")
     r.add_argument("--out", default=None,
                    help="output path (default: report.json, or the --into file when merging)")
     r.add_argument("--into", default=None,

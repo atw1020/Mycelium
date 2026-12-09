@@ -80,15 +80,16 @@ _EVIDENCE_KEYS = ("cases_hit", "observed_vectors", "observed", "events",
                   "simultaneous_driver_ticks")
 
 
-def _gated_points(points, trust, key_fn):
-    """Blank out evidence from points whose node is untrusted in that source.
+def _gated_points(points, trust_fn):
+    """Blank out evidence from points that are unsound in that source.
 
     The point's QUESTION survives (expected cases, drivers, tp command) so
     the merged report still lists what remains to be tested, but a replay
-    whose build drifted at that node cannot credit any coverage there."""
+    whose build contradicts the point's evidence positions cannot credit
+    any coverage there."""
     out = []
     for p in points:
-        if trust.get(key_fn(p), True):
+        if trust_fn(p):
             out.append(p)
             continue
         q = dict(p)
@@ -98,6 +99,44 @@ def _gated_points(points, trust, key_fn):
         q["covered"] = False
         out.append(q)
     return out
+
+
+def _point_alignment(comps, point, drivers_key):
+    """Is this point's evidence sound in a source with component map `comps`?
+
+    Expression/order evidence is sampled at the DRIVERS' positions, and the
+    target node may be QUIESCENT: a node that never changed state emits no
+    packets, so "unobserved" there is NOT build drift. Gating these points
+    on the node's own trust silently discarded coverage the single report
+    had -- a merged report must never score below its sources. The node
+    only disqualifies a source on POSITIVE divergence: a block-type mismatch
+    or a missing Loc contradicts the RIL's claim about the merge point.
+
+    Drivers must be verified in the source: a drifted driver taints every
+    vector/order event sampled through it. Requiring verification costs
+    nothing for quiescent drivers -- _value_at can only produce values from
+    observed transitions or first-seen baselines, so a source with an
+    unobserved driver samples no vectors for the point anyway (its hits are
+    necessarily empty). Drivers absent from the map (hand-written/minimal
+    reports) are assumed aligned, mirroring _source_trust's leniency.
+
+    drivers_key None (comparator points) keeps the conservative node-level
+    check: comparator outcomes are sampled from input/side-input strengths,
+    but the point does not record which drivers, so the node itself must be
+    verified observed."""
+    node = point.get("node")
+    ncomp = comps.get(node)
+    if not isinstance(ncomp, dict):
+        return True  # node absent from the source: lenient default
+    if drivers_key is None:
+        return _source_trust(ncomp)[0]
+    if ncomp.get("block_mismatches") or ncomp.get("status") == "no_loc":
+        return False
+    for d in point.get(drivers_key) or []:
+        dcomp = comps.get(d)
+        if dcomp is not None and not _source_trust(dcomp)[0]:
+            return False
+    return True
 
 
 def _merge_components(comp_a, comp_b, la, lb):
@@ -162,6 +201,28 @@ def _merge_components(comp_a, comp_b, la, lb):
                     if tk not in ticks:
                         ticks.append(tk)
 
+        # lineage carry-forward: an already-merged side keeps the source
+        # labels that earned its evidence; the current fold's label applies
+        # only to unmerged sides (folding N replays must not flatten the
+        # provenance of the first N-1 into one wrapper label)
+        updated = []
+        for label, side in ok_sides:
+            for x in (side.get("updated_from") or [label]):
+                if x not in updated:
+                    updated.append(x)
+        stale, stale_seen = [], set()
+        for label, side in sides:
+            entries = side.get("stale_from")
+            if entries:
+                for x in entries:
+                    src = x.get("source")
+                    if src and src not in stale_seen:
+                        stale_seen.add(src)
+                        stale.append(x)
+            elif not trust[label][0] and label not in stale_seen:
+                stale_seen.add(label)
+                stale.append({"source": label, "reason": trust[label][1]})
+
         merged = {
             "type": ctype,
             "locs": locs,
@@ -176,11 +237,8 @@ def _merge_components(comp_a, comp_b, la, lb):
             ],
             "edge_holes": [list(e) for e in sorted(edge_holes, key=str)],
             "holes": [],
-            "updated_from": [label for label, _side in ok_sides],
-            "stale_from": [
-                {"source": label, "reason": trust[label][1]}
-                for label, _side in sides if not trust[label][0]
-            ],
+            "updated_from": updated,
+            "stale_from": stale,
         }
         mism = next((side.get("block_mismatches")
                      for _label, side in sides if side.get("block_mismatches")),
@@ -407,27 +465,25 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
     comps_a = a.get("components") or {}
     comps_b = b.get("components") or {}
     comps = _merge_components(comps_a, comps_b, la, lb)
-    # per-node alignment gates: a source whose build drifted at a node
-    # cannot credit expression/comparator/order evidence there either
-    trust_a = {n: _source_trust(c)[0] for n, c in comps_a.items()}
-    trust_b = {n: _source_trust(c)[0] for n, c in comps_b.items()}
+    # per-point alignment gates: a source whose build contradicts a point's
+    # evidence positions cannot credit coverage there (see _point_alignment)
     expr = _merge_points_by_key(
-        _gated_points(a.get("expression_cover_points") or [], trust_a,
-                      lambda p: p.get("node")),
-        _gated_points(b.get("expression_cover_points") or [], trust_b,
-                      lambda p: p.get("node")),
+        _gated_points(a.get("expression_cover_points") or [],
+                      lambda p: _point_alignment(comps_a, p, "inputs")),
+        _gated_points(b.get("expression_cover_points") or [],
+                      lambda p: _point_alignment(comps_b, p, "inputs")),
         lambda p: p.get("node"), _merge_expr_point)
     cmp_pts = _merge_points_by_key(
-        _gated_points(a.get("comparator_cover_points") or [], trust_a,
-                      lambda p: p.get("node")),
-        _gated_points(b.get("comparator_cover_points") or [], trust_b,
-                      lambda p: p.get("node")),
+        _gated_points(a.get("comparator_cover_points") or [],
+                      lambda p: _point_alignment(comps_a, p, None)),
+        _gated_points(b.get("comparator_cover_points") or [],
+                      lambda p: _point_alignment(comps_b, p, None)),
         lambda p: p.get("id"), _merge_cmp_point)
     order_pts = _merge_order_points(
-        _gated_points(a.get("update_order_points") or [], trust_a,
-                      lambda p: p.get("node")), la,
-        _gated_points(b.get("update_order_points") or [], trust_b,
-                      lambda p: p.get("node")), lb)
+        _gated_points(a.get("update_order_points") or [],
+                      lambda p: _point_alignment(comps_a, p, "drivers")), la,
+        _gated_points(b.get("update_order_points") or [],
+                      lambda p: _point_alignment(comps_b, p, "drivers")), lb)
     glitch = _merge_glitch(
         a.get("glitch_suppression"), b.get("glitch_suppression"), la, lb)
 
@@ -461,6 +517,31 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
             f"{sum(1 for p in cmp_pts if p.get('covered'))}/{len(cmp_pts)}"),
         "glitches_suppressed": len(glitch.get("suppressed") or []),
     }
+    # alignment warnings must not vanish in a merge: carry a source's note
+    # forward so folded reports still flag coordinate-frame mismatch
+    for key in ("position_alignment_warning", "partial_alignment_note"):
+        note = next(((rep.get("summary") or {}).get(key) for rep in (a, b)),
+                    None)
+        if note:
+            summary[key] = note
+
+    # lineage carry-forward: folding an already-merged report keeps its
+    # source entries (deduped by label) instead of collapsing them into one
+    # wrapper; unmerged sides contribute their own entry
+    sources, seen_labels = [], set()
+    for side, label, origin in ((a, la, origin_a), (b, lb, origin_b)):
+        sub = (side.get("meta") or {}).get("sources")
+        if sub:
+            for e in sub:
+                lab = e.get("label")
+                if lab and lab not in seen_labels:
+                    seen_labels.add(lab)
+                    sources.append(e)
+            continue
+        if label not in seen_labels:
+            seen_labels.add(label)
+            sources.append(_source_entry(label, origin, side))
+
     return {
         "meta": {
             "tool": "mycelium-mvp",
@@ -473,10 +554,7 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
             # generation in (sha_a == sha_b is guaranteed by the check above;
             # a single-sided stamp is inherited so the next merge is checked)
             **({"ril_sha": sha_a or sha_b} if (sha_a or sha_b) else {}),
-            "sources": [
-                _source_entry(la, origin_a, a),
-                _source_entry(lb, origin_b, b),
-            ],
+            "sources": sources,
         },
         "decode_stats": stats,
         "summary": summary,
