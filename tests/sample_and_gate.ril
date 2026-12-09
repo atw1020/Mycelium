@@ -1,0 +1,12 @@
+circuit @redpiler_dump {
+  %0 = repeater 4, false, false, false, [%1:0], []  # Loc: (114, 8, 107)
+  %1 = repeater 4, true, false, false, [%2:0], []  # Loc: (114, 8, 108)
+  %2 = repeater 4, true, false, false, [%3:0], []  # Loc: (114, 8, 109)
+  %3 = repeater 4, true, false, false, [%4:1], []  # Loc: (114, 8, 110)
+  %4 = torch false, [%5:0, %7:0]  # Loc: (116, 8, 111)
+  %5 = torch true, [%6:1]  # Loc: (117, 9, 110)
+  %6 = lever false  # Loc: (120, 8, 110)
+  %7 = torch false, [%8:1]  # Loc: (117, 9, 112)
+  %8 = lever true  # Loc: (120, 8, 112)
+  %9 = wire 0, [%4:1]  # Loc: (115, 8, 111)
+}

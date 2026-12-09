@@ -1,0 +1,8 @@
+circuit @redpiler_dump {
+  %0 = lamp true, [%1:6]  # Loc: (779, 8, 255)
+  %1 = torch true, [%2:0, %3:0]  # Loc: (776, 8, 258)
+  %2 = torch false, [%4:1]  # Loc: (777, 9, 257)
+  %3 = torch false, [%5:1]  # Loc: (777, 9, 259)
+  %4 = lever true  # Loc: (780, 8, 257)
+  %5 = lever true  # Loc: (780, 8, 259)
+}

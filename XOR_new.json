@@ -1,0 +1,999 @@
+{
+  "meta": {
+    "tool": "mycelium-mvp",
+    "circuit": "redpiler_dump",
+    "backend": null,
+    "total_ticks": 162,
+    "nodes": 12,
+    "ril_sha": "a9444316eadb19f3",
+    "replay": {
+      "name": "2026-12-07T19:27:39",
+      "protocol_version": 772,
+      "data_version": 4440
+    }
+  },
+  "decode_stats": {
+    "packet_ok": 8,
+    "packet_failures": 0,
+    "non_block_skipped": 166,
+    "unknown_block_states": 0,
+    "block_entity_data_events": 0
+  },
+  "summary": {
+    "unobserved_nodes": [
+      "0",
+      "2",
+      "3",
+      "5",
+      "6",
+      "10",
+      "11"
+    ],
+    "toggle_coverage": "8/24",
+    "toggle_edges_total": 24,
+    "expression_points_covered": "2/4",
+    "expression_cases_hit": "6/12",
+    "update_order_points": "0/4",
+    "comparator_points_covered": "0/0",
+    "glitches_suppressed": 1,
+    "position_alignment_warning": null,
+    "partial_alignment_note": "only 6/13 RIL component positions appear in packet events: if the replay looks like a full run, the RIL's coordinate frame may not match the recorded world (e.g. dumped from an MCHPRS plot, recorded on an in-world build) -- unobserved nodes contribute no evidence: their expected toggle edges stay as holes and their expression/order cases cannot be proven; check the Loc coordinates",
+    "block_type_mismatches": 0
+  },
+  "components": {
+    "0": {
+      "type": "lamp",
+      "locs": [
+        [
+          779,
+          8,
+          255
+        ]
+      ],
+      "status": "unobserved",
+      "block_mismatches": null,
+      "note": null,
+      "missing_coverage": true,
+      "tp_command": "/tp 779.5 8.5 255.5",
+      "observed_values": [],
+      "value_ticks": {},
+      "edges_expected": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit": [],
+      "edges_hit_detail": [],
+      "holes": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    "1": {
+      "type": "torch",
+      "locs": [
+        [
+          775,
+          8,
+          262
+        ]
+      ],
+      "status": "observed",
+      "baseline_inferred": true,
+      "block_mismatches": null,
+      "note": null,
+      "missing_coverage": true,
+      "tp_command": "/tp 775.5 8.5 262.5",
+      "observed_values": [
+        "False"
+      ],
+      "value_ticks": {
+        "-1": [
+          false
+        ],
+        "98": [
+          false
+        ]
+      },
+      "edges_expected": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit": [],
+      "edges_hit_detail": [],
+      "holes": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    "2": {
+      "type": "torch",
+      "locs": [
+        [
+          775,
+          8,
+          264
+        ]
+      ],
+      "status": "unobserved",
+      "block_mismatches": null,
+      "note": null,
+      "missing_coverage": true,
+      "tp_command": "/tp 775.5 8.5 264.5",
+      "observed_values": [],
+      "value_ticks": {},
+      "edges_expected": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit": [],
+      "edges_hit_detail": [],
+      "holes": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    "3": {
+      "type": "torch",
+      "locs": [
+        [
+          776,
+          8,
+          258
+        ]
+      ],
+      "status": "unobserved",
+      "block_mismatches": null,
+      "note": null,
+      "missing_coverage": true,
+      "tp_command": "/tp 776.5 8.5 258.5",
+      "observed_values": [],
+      "value_ticks": {},
+      "edges_expected": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit": [],
+      "edges_hit_detail": [],
+      "holes": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    "4": {
+      "type": "torch",
+      "locs": [
+        [
+          776,
+          9,
+          263
+        ]
+      ],
+      "status": "observed",
+      "baseline_inferred": true,
+      "block_mismatches": null,
+      "note": null,
+      "missing_coverage": false,
+      "tp_command": null,
+      "observed_values": [
+        "False",
+        "True"
+      ],
+      "value_ticks": {
+        "-1": [
+          true
+        ],
+        "66": [
+          false
+        ],
+        "96": [
+          true
+        ]
+      },
+      "edges_expected": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit_detail": [
+        {
+          "edge": [
+            false,
+            true
+          ],
+          "ticks": [
+            96
+          ]
+        },
+        {
+          "edge": [
+            true,
+            false
+          ],
+          "ticks": [
+            66
+          ]
+        }
+      ],
+      "holes": []
+    },
+    "5": {
+      "type": "torch",
+      "locs": [
+        [
+          777,
+          9,
+          257
+        ]
+      ],
+      "status": "unobserved",
+      "block_mismatches": null,
+      "note": null,
+      "missing_coverage": true,
+      "tp_command": "/tp 777.5 9.5 257.5",
+      "observed_values": [],
+      "value_ticks": {},
+      "edges_expected": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit": [],
+      "edges_hit_detail": [],
+      "holes": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    "6": {
+      "type": "torch",
+      "locs": [
+        [
+          777,
+          9,
+          259
+        ]
+      ],
+      "status": "unobserved",
+      "block_mismatches": null,
+      "note": null,
+      "missing_coverage": true,
+      "tp_command": "/tp 777.5 9.5 259.5",
+      "observed_values": [],
+      "value_ticks": {},
+      "edges_expected": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit": [],
+      "edges_hit_detail": [],
+      "holes": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    "7": {
+      "type": "torch",
+      "locs": [
+        [
+          777,
+          9,
+          262
+        ],
+        [
+          777,
+          9,
+          264
+        ]
+      ],
+      "status": "observed",
+      "baseline_inferred": true,
+      "block_mismatches": null,
+      "note": null,
+      "missing_coverage": false,
+      "tp_command": null,
+      "observed_values": [
+        "False",
+        "True"
+      ],
+      "value_ticks": {
+        "-1": [
+          false
+        ],
+        "64": [
+          true
+        ],
+        "94": [
+          false
+        ]
+      },
+      "edges_expected": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit_detail": [
+        {
+          "edge": [
+            false,
+            true
+          ],
+          "ticks": [
+            64
+          ]
+        },
+        {
+          "edge": [
+            true,
+            false
+          ],
+          "ticks": [
+            94
+          ]
+        }
+      ],
+      "holes": []
+    },
+    "9": {
+      "type": "lamp",
+      "locs": [
+        [
+          779,
+          8,
+          266
+        ]
+      ],
+      "status": "observed",
+      "baseline_inferred": true,
+      "block_mismatches": null,
+      "note": null,
+      "missing_coverage": false,
+      "tp_command": null,
+      "observed_values": [
+        "False",
+        "True"
+      ],
+      "value_ticks": {
+        "-1": [
+          false
+        ],
+        "96": [
+          true
+        ],
+        "102": [
+          false
+        ]
+      },
+      "edges_expected": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit_detail": [
+        {
+          "edge": [
+            false,
+            true
+          ],
+          "ticks": [
+            96
+          ]
+        },
+        {
+          "edge": [
+            true,
+            false
+          ],
+          "ticks": [
+            102
+          ]
+        }
+      ],
+      "holes": []
+    },
+    "10": {
+      "type": "lever",
+      "locs": [
+        [
+          780,
+          8,
+          257
+        ]
+      ],
+      "status": "unobserved",
+      "block_mismatches": null,
+      "note": null,
+      "missing_coverage": true,
+      "tp_command": "/tp 780.5 8.5 257.5",
+      "observed_values": [],
+      "value_ticks": {},
+      "edges_expected": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit": [],
+      "edges_hit_detail": [],
+      "holes": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    "11": {
+      "type": "lever",
+      "locs": [
+        [
+          780,
+          8,
+          259
+        ]
+      ],
+      "status": "unobserved",
+      "block_mismatches": null,
+      "note": null,
+      "missing_coverage": true,
+      "tp_command": "/tp 780.5 8.5 259.5",
+      "observed_values": [],
+      "value_ticks": {},
+      "edges_expected": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit": [],
+      "edges_hit_detail": [],
+      "holes": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    "12": {
+      "type": "lever",
+      "locs": [
+        [
+          780,
+          8,
+          262
+        ]
+      ],
+      "status": "observed",
+      "baseline_inferred": true,
+      "block_mismatches": null,
+      "note": null,
+      "missing_coverage": false,
+      "tp_command": null,
+      "observed_values": [
+        "False",
+        "True"
+      ],
+      "value_ticks": {
+        "-1": [
+          true
+        ],
+        "62": [
+          false
+        ],
+        "93": [
+          true
+        ]
+      },
+      "edges_expected": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit": [
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ],
+      "edges_hit_detail": [
+        {
+          "edge": [
+            false,
+            true
+          ],
+          "ticks": [
+            93
+          ]
+        },
+        {
+          "edge": [
+            true,
+            false
+          ],
+          "ticks": [
+            62
+          ]
+        }
+      ],
+      "holes": []
+    }
+  },
+  "expression_cover_points": [
+    {
+      "id": "expr:1",
+      "node": "1",
+      "inputs": [
+        "4",
+        "7"
+      ],
+      "cases_expected": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "cases_hit": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "cases_missing": [],
+      "covered": true,
+      "observed_vectors": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          1
+        ]
+      ],
+      "tp_command": "/tp 775.5 8.5 262.5"
+    },
+    {
+      "id": "expr:2",
+      "node": "2",
+      "inputs": [
+        "4",
+        "7"
+      ],
+      "cases_expected": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "cases_hit": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "cases_missing": [],
+      "covered": true,
+      "observed_vectors": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          0
+        ],
+        [
+          1,
+          1
+        ]
+      ],
+      "tp_command": "/tp 775.5 8.5 264.5"
+    },
+    {
+      "id": "expr:3",
+      "node": "3",
+      "inputs": [
+        "5",
+        "6"
+      ],
+      "cases_expected": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "cases_hit": [],
+      "cases_missing": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "covered": false,
+      "observed_vectors": [],
+      "tp_command": "/tp 776.5 8.5 258.5"
+    },
+    {
+      "id": "expr:9",
+      "node": "9",
+      "inputs": [
+        "2",
+        "1"
+      ],
+      "cases_expected": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "cases_hit": [],
+      "cases_missing": [
+        [
+          0,
+          0
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          1,
+          0
+        ]
+      ],
+      "covered": false,
+      "observed_vectors": [],
+      "tp_command": "/tp 779.5 8.5 266.5"
+    }
+  ],
+  "update_order_points": [
+    {
+      "id": "order:1",
+      "node": "1",
+      "drivers": [
+        "4",
+        "7"
+      ],
+      "drivers_unobserved": [],
+      "possible_orders": 2,
+      "simultaneous_driver_ticks": [],
+      "events": [],
+      "covered": false,
+      "order": null,
+      "tp_command": "/tp 775.5 8.5 262.5",
+      "note": "no two drivers changed on the same tick during the replay: order semantics unexercised -- with 2 drivers there are 2! = 2 same-tick interleavings to verify once exercised (the window is ~50ms -- hard to hit by hand; driver path-length skew or MCHPRS clocking can produce it)"
+    },
+    {
+      "id": "order:2",
+      "node": "2",
+      "drivers": [
+        "4",
+        "7"
+      ],
+      "drivers_unobserved": [],
+      "possible_orders": 2,
+      "simultaneous_driver_ticks": [],
+      "events": [],
+      "covered": false,
+      "order": null,
+      "tp_command": "/tp 775.5 8.5 264.5",
+      "note": "no two drivers changed on the same tick during the replay: order semantics unexercised -- with 2 drivers there are 2! = 2 same-tick interleavings to verify once exercised (the window is ~50ms -- hard to hit by hand; driver path-length skew or MCHPRS clocking can produce it)"
+    },
+    {
+      "id": "order:3",
+      "node": "3",
+      "drivers": [
+        "5",
+        "6"
+      ],
+      "drivers_unobserved": [
+        "5",
+        "6"
+      ],
+      "possible_orders": 2,
+      "simultaneous_driver_ticks": [],
+      "events": [],
+      "covered": false,
+      "order": null,
+      "tp_command": "/tp 776.5 8.5 258.5",
+      "note": "no two drivers changed on the same tick during the replay: order semantics unexercised -- with 2 drivers there are 2! = 2 same-tick interleavings to verify once exercised (the window is ~50ms -- hard to hit by hand; driver path-length skew or MCHPRS clocking can produce it)"
+    },
+    {
+      "id": "order:9",
+      "node": "9",
+      "drivers": [
+        "1",
+        "2"
+      ],
+      "drivers_unobserved": [
+        "2"
+      ],
+      "possible_orders": 2,
+      "simultaneous_driver_ticks": [],
+      "events": [],
+      "covered": false,
+      "order": null,
+      "tp_command": "/tp 779.5 8.5 266.5",
+      "note": "no two drivers changed on the same tick during the replay: order semantics unexercised -- with 2 drivers there are 2! = 2 same-tick interleavings to verify once exercised (the window is ~50ms -- hard to hit by hand; driver path-length skew or MCHPRS clocking can produce it)"
+    }
+  ],
+  "comparator_cover_points": [],
+  "glitch_suppression": {
+    "settle_guard": {
+      "enabled": true,
+      "mode": "auto",
+      "rule": "a transition at tick t is suspect when any driver had a proven transition at t_d with 0 < t - t_d <= K (K = max driver hop-depth, the path-skew bound); it is suppressed only when it is a transient excursion: the next sample reverts to the previous value within K+1 ticks. Persistent and sequential changes are kept; suppression errs toward under-counting.",
+      "per_node": {
+        "0": {
+          "K": 2,
+          "drivers": [
+            "3"
+          ]
+        },
+        "1": {
+          "K": 2,
+          "drivers": [
+            "4",
+            "7"
+          ]
+        },
+        "2": {
+          "K": 2,
+          "drivers": [
+            "4",
+            "7"
+          ]
+        },
+        "3": {
+          "K": 1,
+          "drivers": [
+            "5",
+            "6"
+          ]
+        },
+        "4": {
+          "K": 1,
+          "drivers": [
+            "7"
+          ]
+        },
+        "9": {
+          "K": 3,
+          "drivers": [
+            "2",
+            "1"
+          ]
+        }
+      }
+    },
+    "clock_sync": {
+      "enabled": false,
+      "active": false,
+      "clock_events": 0,
+      "epoch_rule": "a set_time packet at tick b keeps transitions at ticks b and b+1 (b+1 guards delayed elements); transitions elsewhere are suppressed"
+    },
+    "suppressed": [
+      {
+        "node": "1",
+        "tick": 96,
+        "stage": "toggle",
+        "reasons": [
+          "settle-excursion"
+        ],
+        "value": "True",
+        "K": 2,
+        "drivers": [
+          "4",
+          "7"
+        ]
+      }
+    ]
+  }
+}

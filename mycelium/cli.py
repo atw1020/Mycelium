@@ -1,0 +1,251 @@
+import argparse
+import importlib.util
+import json
+from pathlib import Path
+
+from .ril import parse_ril, pick_circuit, ril_fingerprint
+from .flashback import load_replay
+from .protocol import (
+    decode_packet, read_varint,
+    PACKET_BLOCK_UPDATE, PACKET_SECTION_BLOCKS_UPDATE, PACKET_BLOCK_ENTITY_DATA,
+)
+from .coverage import WorldTimeline, build_report, scan_clock_ticks
+from .merge import merge_reports, source_label
+
+
+def cmd_report(args):
+    ril_text = Path(args.ril).read_text()
+    circuits = parse_ril(ril_text)
+    circuit = pick_circuit(circuits, args.circuit)
+    table = json.loads(Path(args.blockdata).read_text())
+    meta, total_ticks, events = load_replay(args.replay)
+
+    # --settle-guard: auto (RIL-derived K, default) | off | integer override
+    settle_guard = args.settle_guard
+    if settle_guard not in ("auto", "off"):
+        try:
+            settle_guard = int(settle_guard)
+        except ValueError:
+            raise SystemExit(
+                "[mycelium] --settle-guard expects 'auto', 'off', or an "
+                f"integer K, got {args.settle_guard!r}")
+
+    # --clock-sync: scan the stream for set_time packets up front; an empty
+    # result means the replay carries no recognizable clock events and the
+    # filter stays inactive (the settle guard still applies)
+    clock_ticks = None
+    if args.clock_sync:
+        clock_ticks = scan_clock_ticks(events, table)
+        if not clock_ticks:
+            print("[mycelium] WARNING: --clock-sync requested but the replay "
+                  "contains no recognizable set_time packets (body-only "
+                  "recordings hide them); clock sync is inactive")
+
+    # map RIL component positions to their acceptable block types so the
+    # timeline can flag genuine stream/world type divergences (wall torches
+    # are alias-equivalent to torches and no longer flagged)
+    from .coverage import ril_expected_types
+    tl = WorldTimeline(table, ril_expected_types(circuit))
+    block_ids = {PACKET_BLOCK_UPDATE, PACKET_SECTION_BLOCKS_UPDATE,
+                 PACKET_BLOCK_ENTITY_DATA}
+    known_ids = set(table.get("packet_ids", {}).values())
+    for tick, kind, payload in events:
+        if kind != "packet":
+            continue
+        # Packets for block-irrelevant types (entity motion, time, sound, ...)
+        # are skipped, not counted as decode failures.
+        try:
+            pid, _ = read_varint(payload, 0)
+        except ValueError:
+            pid = None
+        if pid in known_ids and pid not in block_ids:
+            tl.decode_skipped += 1
+            continue
+        try:
+            changes = decode_packet(payload, table, args.packet_ids, args.section_layout)
+            tl.decode_ok += 1
+            tl.apply(tick, changes)
+        except ValueError:
+            tl.decode_fail += 1
+
+    report = build_report(circuit, tl, total_ticks, tp_style=args.tp_style,
+                          clock_ticks=clock_ticks, settle_guard=settle_guard)
+    # lineage stamp: merges refuse to cross RIL revisions (see merge.py)
+    report["meta"]["ril_sha"] = ril_fingerprint(ril_text)
+    if meta:
+        report["meta"]["replay"] = {
+            "name": meta.get("name"),
+            # Flashback zip metadata.json uses snake_case; extracted dirs /
+            # older exports use camelCase -- accept both.
+            "protocol_version": meta.get("protocol_version",
+                                         meta.get("protocolVersion")),
+            "data_version": meta.get("data_version",
+                                     meta.get("dataVersion")),
+        }
+    if args.into:
+        into_path = Path(args.into)
+        existing = json.loads(into_path.read_text())
+        try:
+            report = merge_reports(
+                existing, report,
+                label_b=Path(args.replay).name,
+                origin_a=str(into_path), origin_b=str(Path(args.replay)),
+            )
+        except ValueError as exc:
+            raise SystemExit(f"[mycelium] merge into {args.into} failed: {exc}")
+        out = Path(args.out) if args.out else into_path
+    else:
+        out = Path(args.out) if args.out else Path("report.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2))
+    if args.into:
+        labels = ", ".join(s["label"] for s in report["meta"]["sources"])
+        print(f"[mycelium] merged coverage from {len(report['meta']['sources'])} "
+              f"sources ({labels})")
+    s = report["summary"]
+    d = report["decode_stats"]
+    print(f"[mycelium] wrote {out}")
+    print(f"  toggle edges:    {s.get('toggle_coverage', '?')}")
+    print(f"  expression:      {s['expression_points_covered']} merge nodes "
+          f"fully covered, {s['expression_cases_hit']} canonical input-case "
+          f"vectors")
+    print(f"  order points:    {s['update_order_points']}")
+    gs = report.get("glitch_suppression") or {}
+    sg = gs.get("settle_guard") or {}
+    cs = gs.get("clock_sync") or {}
+    sg_desc = (f"on (K from RIL depths)" if sg.get("mode") == "auto"
+               else f"on (K={sg.get('mode')})" if sg.get("enabled")
+               else "off")
+    cs_desc = (f"on ({cs.get('clock_events', 0)} clock events"
+               + (")" if cs.get("active") else ", inactive)")) \
+        if cs.get("enabled") else "off"
+    print(f"  glitch filter:   settle-guard {sg_desc}, clock-sync {cs_desc}; "
+          f"{len(gs.get('suppressed') or [])} sample(s) suppressed")
+    print(f"  packet decode:   {d['packet_ok']} ok, {d['packet_failures']} failed, "
+          f"{d.get('non_block_skipped', 0)} non-block skipped, "
+          f"{d['unknown_block_states']} unknown states")
+    if tl.decode_fail:
+        print("  hint: try --packet-ids no, or --section-layout shift12 / shift32")
+    if s.get("position_alignment_warning"):
+        print(f"  WARNING: {s['position_alignment_warning']}")
+    if s.get("partial_alignment_note"):
+        print(f"  note: {s['partial_alignment_note']}")
+    if s.get("block_type_mismatches"):
+        print(f"  note: {s['block_type_mismatches']} component(s) have stream "
+              f"events at positions whose block type is not an acceptable "
+              f"variant of the RIL type; see block_mismatches in the report")
+
+
+def cmd_merge(args):
+    pa, pb = Path(args.reports[0]), Path(args.reports[1])
+    a = json.loads(pa.read_text())
+    b = json.loads(pb.read_text())
+    try:
+        merged = merge_reports(
+            a, b,
+            label_a=args.label_a or source_label(a, pa.stem),
+            label_b=args.label_b or source_label(b, pb.stem),
+            origin_a=str(pa), origin_b=str(pb),
+        )
+    except ValueError as exc:
+        raise SystemExit(f"[mycelium] merge failed: {exc}")
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(merged, indent=2))
+    labels = ", ".join(s["label"] for s in merged["meta"]["sources"])
+    s = merged["summary"]
+    print(f"[mycelium] merged {labels} -> {out}")
+    print(f"  toggle edges:    {s.get('toggle_coverage', '?')}")
+    print(f"  expression:      {s['expression_points_covered']} points, "
+          f"{s['expression_cases_hit']} cases")
+    print(f"  comparator:      {s['comparator_points_covered']}")
+    print(f"  order points:    {s['update_order_points']}")
+
+
+def cmd_dump_replay(args):
+    meta, total_ticks, events = load_replay(args.replay)
+    if meta:
+        print(f"replay: {meta.get('name')} protocol={meta.get('protocolVersion')} "
+              f"data={meta.get('dataVersion')}")
+    print(f"ticks: {total_ticks}, events: {len(events)}")
+    shown = 0
+    for tick, kind, payload in events:
+        if kind == "packet" and shown < args.limit:
+            print(f"  t={tick} packet {len(payload)}B: {payload[:24].hex()}")
+            shown += 1
+
+
+def cmd_gen_blockdata(args):
+    path = Path(__file__).parent.parent / "tools" / "gen_blockdata.py"
+    spec = importlib.util.spec_from_file_location("gen_blockdata", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.generate(args.mchprs, args.out)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="mycelium")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("report", help="generate coverage report from RIL + replay")
+    r.add_argument("--ril", required=True)
+    r.add_argument("--replay", required=True)
+    r.add_argument("--out", default=None,
+                   help="output path (default: report.json, or the --into file when merging)")
+    r.add_argument("--into", default=None,
+                   help="existing report JSON to merge this replay's coverage into")
+    r.add_argument(
+        "--blockdata",
+        default=str(Path(__file__).parent / "data" / "blocks_1_20_4.json"),
+    )
+    r.add_argument("--circuit", default="last", help="'last', 'first', index, or name")
+    r.add_argument("--packet-ids", default="auto", choices=["auto", "yes", "no"])
+    r.add_argument("--section-layout", default="auto",
+                      choices=["auto", "shift32", "shift12", "v1218",
+                               "v1218_fixpos"])
+    r.add_argument("--tp-style", default="auto",
+                      choices=["auto", "vanilla", "mchprs"],
+                      help="syntax for generated /tp commands: mchprs uses "
+                           "bare coordinates (/tp x y z), vanilla uses a "
+                           "selector (/tp @s x y z); auto picks mchprs for "
+                           "redpiler/MCHPRS circuits, vanilla otherwise")
+    r.add_argument("--settle-guard", default="auto",
+                      help="glitch suppression from RIL topology: 'auto' "
+                           "(default) derives a per-node stabilization "
+                           "window K = max driver hop-depth and drops "
+                           "transient output excursions inside it; 'off' "
+                           "disables the guard; an integer forces a uniform "
+                           "K on every node")
+    r.add_argument("--clock-sync", action="store_true",
+                      help="only count transitions at world-clock epoch "
+                           "boundaries: a recorded set_time packet at tick b "
+                           "keeps transitions at ticks b and b+1, everything "
+                           "else is suppressed as unaligned. Needs the replay "
+                           "to contain set_time packets (id-prefixed frames); "
+                           "vanilla every-tick time broadcasts make this a "
+                           "pass-through, clocked MCHPRS runs get clean "
+                           "epoch sampling")
+    r.set_defaults(func=cmd_report)
+
+    m = sub.add_parser("merge", help="merge two Mycelium reports (union of coverage)")
+    m.add_argument("reports", nargs=2, help="two report JSON files (same circuit)")
+    m.add_argument("--out", default="merged.json")
+    m.add_argument("--label-a", default=None, help="source label for report A")
+    m.add_argument("--label-b", default=None, help="source label for report B")
+    m.set_defaults(func=cmd_merge)
+
+    d = sub.add_parser("dump-replay", help="debug: list replay events")
+    d.add_argument("replay")
+    d.add_argument("--limit", type=int, default=20)
+    d.set_defaults(func=cmd_dump_replay)
+
+    g = sub.add_parser("gen-blockdata", help="generate block/packet table from an MCHPRS checkout")
+    g.add_argument("--mchprs", required=True, help="path to MCHPRS repo checkout")
+    g.add_argument(
+        "--out", default=None,
+        help="output path (default: mycelium/data/blocks_<version>.json, auto-detected)",
+    )
+    g.set_defaults(func=cmd_gen_blockdata)
+
+    args = ap.parse_args()
+    args.func(args)

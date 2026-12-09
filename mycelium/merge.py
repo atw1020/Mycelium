@@ -1,0 +1,461 @@
+"""Merge Mycelium coverage reports.
+
+All coverage predicates are monotonic: observed sets only grow across
+replays. Merging two reports for the same circuit is therefore a union of
+evidence (observed values/strengths, hit toggle edges, expression-case
+hits, comparator outcomes) followed by recomputation of the derived fields
+(holes, missing cases, covered flags, summary). Tick numbers are per-replay,
+so tick-keyed provenance (value_ticks, update-order points) is namespaced by
+a source label -- replay A tick 6 and replay B tick 6 are different
+observations.
+
+Merging is ALIGNMENT-GATED per component: builds drift across regressions,
+so a source only updates a component when its packet stream verified that
+component at its RIL position (status "observed", no block-type divergence).
+Drifted sources are recorded in the component's stale_from list and change
+nothing -- they can neither add evidence nor erase previously merged
+coverage. The same gate applies to expression/comparator/order points via
+their node.
+"""
+from .coverage import TYPE_TO_BLOCK, tp_command
+
+# ORE comparator condition outcomes; keep in sync with
+# coverage.build_comparator_points.
+COMP_CONDITIONS = {
+    "a_eq_b": {"eq", "neq"},
+    "a_gt_b": {"gt", "lte"},
+    "a_zero": {"zero", "nonzero"},
+    "b_zero": {"zero", "nonzero"},
+}
+
+_STATUS_RANK = {"observed": 2, "unobserved": 1, "no_loc": 0}
+
+
+def sanitize_label(text):
+    """Filesystem/chat-safe label for a replay source."""
+    out = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in str(text))
+    return out or "r"
+
+
+def source_label(report, fallback="r"):
+    """Best available label for a report: its replay name, else fallback."""
+    meta = report.get("meta") or {}
+    replay = meta.get("replay")
+    if isinstance(replay, dict) and replay.get("name"):
+        return replay["name"]
+    return fallback
+
+
+def _has_universe(ctype):
+    # mirrors build_report: a binary universe exists when the RIL type maps
+    # to a tracked block
+    return TYPE_TO_BLOCK.get(ctype) is not None
+
+
+def _source_trust(comp):
+    """Is this source's evidence for a component trustworthy?
+
+    Coverage evidence for a component is only valid if that replay's packet
+    stream actually verified the component AT the RIL position: the status
+    must be "observed" and no block-type divergence may be flagged there.
+    Builds drift across regressions -- a component that moved, was removed,
+    or had a different block placed at its position contributes NOTHING to
+    merged coverage, because its events describe a different build. Sources
+    without a status field (hand-written reports) are trusted: there is
+    nothing to contradict them."""
+    if not isinstance(comp, dict):
+        return False, "absent"
+    if comp.get("block_mismatches"):
+        return False, "type_mismatch"
+    status = comp.get("status")
+    if status == "unobserved":
+        return False, "no_events"
+    if status == "no_loc":
+        return False, "no_loc"
+    return True, None
+
+
+# evidence keys blanked out for points whose node is untrusted in a source
+_EVIDENCE_KEYS = ("cases_hit", "observed_vectors", "observed", "events",
+                  "simultaneous_driver_ticks")
+
+
+def _gated_points(points, trust, key_fn):
+    """Blank out evidence from points whose node is untrusted in that source.
+
+    The point's QUESTION survives (expected cases, drivers, tp command) so
+    the merged report still lists what remains to be tested, but a replay
+    whose build drifted at that node cannot credit any coverage there."""
+    out = []
+    for p in points:
+        if trust.get(key_fn(p), True):
+            out.append(p)
+            continue
+        q = dict(p)
+        for k in _EVIDENCE_KEYS:
+            if k in q:
+                q[k] = []
+        q["covered"] = False
+        out.append(q)
+    return out
+
+
+def _merge_components(comp_a, comp_b, la, lb):
+    """Merge two reports' component maps, gated by per-source alignment.
+
+    Only a source whose stream VERIFIED the component at its RIL position
+    (status "observed", no type divergence) contributes evidence: observed
+    values, value ticks, strengths, hit edges. A drifted source (component
+    moved/removed/replaced) is recorded in stale_from and changes nothing,
+    so previously merged coverage survives build churn instead of being
+    diluted or erased. Expected edges are the circuit's question, not
+    evidence: they are unioned from both sources."""
+    out = {}
+    names = list(comp_a) + [n for n in comp_b if n not in comp_a]
+    for name in names:
+        a, b = comp_a.get(name), comp_b.get(name)
+        if a is None or b is None:
+            out[name] = dict(a if b is None else b)
+            continue
+        ctype = a.get("type") or b.get("type")
+        locs = a.get("locs") or b.get("locs") or []
+        sides = ((la, a), (lb, b))
+        trust = {label: _source_trust(side) for label, side in sides}
+        ok_sides = [(label, side) for label, side in sides if trust[label][0]]
+
+        sa = a.get("status", "no_loc")
+        sb = b.get("status", "no_loc")
+        status = sa if _STATUS_RANK.get(sa, 0) >= _STATUS_RANK.get(sb, 0) else sb
+
+        observed = set()
+        strengths = set()
+        has_strengths = False
+        value_ticks = {}
+        for label, side in ok_sides:
+            observed |= set(side.get("observed_values") or [])
+            if "observed_strengths" in side:
+                has_strengths = True
+                strengths |= set(side.get("observed_strengths") or [])
+            for t, vals in (side.get("value_ticks") or {}).items():
+                key = t if ":" in str(t) else f"{label}:{t}"
+                value_ticks[key] = vals
+
+        expected_edges = set()
+        for _label, side in sides:
+            for e in side.get("edges_expected") or []:
+                expected_edges.add(tuple(e))
+        hit_edges = set()
+        for _label, side in ok_sides:
+            for e in side.get("edges_hit") or []:
+                hit_edges.add(tuple(e))
+        edge_holes = expected_edges - hit_edges
+
+        merged = {
+            "type": ctype,
+            "locs": locs,
+            "status": status,
+            "observed_values": sorted(observed),
+            "value_ticks": value_ticks,
+            "edges_expected": [list(e) for e in sorted(expected_edges, key=str)],
+            "edges_hit": [list(e) for e in sorted(hit_edges, key=str)],
+            "edge_holes": [list(e) for e in sorted(edge_holes, key=str)],
+            "holes": [],
+            "updated_from": [label for label, _side in ok_sides],
+            "stale_from": [
+                {"source": label, "reason": trust[label][1]}
+                for label, _side in sides if not trust[label][0]
+            ],
+        }
+        mism = next((side.get("block_mismatches")
+                     for _label, side in sides if side.get("block_mismatches")),
+                    None)
+        if mism:
+            merged["block_mismatches"] = mism
+        if any(side.get("baseline_inferred") for _label, side in sides):
+            merged["baseline_inferred"] = True
+        if has_strengths:
+            merged["observed_strengths"] = sorted(strengths)
+        if _has_universe(ctype):
+            merged["holes"] = sorted({"True", "False"} - observed, key=str)
+        missing = bool(locs) and (bool(merged["holes"]) or bool(edge_holes)
+                                  or status != "observed")
+        merged["missing_coverage"] = missing
+        merged["tp_command"] = tp_command(locs) if missing else None
+        out[name] = merged
+    return out
+
+
+def _merge_expr_point(pa, pb):
+    point = dict(pa)
+    expected = {tuple(v) for v in (pa.get("cases_expected") or [])}
+    expected_b = {tuple(v) for v in (pb.get("cases_expected") or [])}
+    if expected_b and expected_b != expected:
+        point["warning"] = "cases_expected differs between sources; kept first"
+    hits = ({tuple(v) for v in (pa.get("cases_hit") or [])}
+            | {tuple(v) for v in (pb.get("cases_hit") or [])})
+    vectors = ({tuple(v) for v in (pa.get("observed_vectors") or [])}
+               | {tuple(v) for v in (pb.get("observed_vectors") or [])})
+    point["cases_hit"] = [list(v) for v in sorted(hits)]
+    point["observed_vectors"] = [list(v) for v in sorted(vectors)]
+    point["cases_missing"] = [list(v) for v in sorted(expected - hits)]
+    point["covered"] = expected <= hits
+    return point
+
+
+def _merge_cmp_point(pa, pb):
+    point = dict(pa)
+    observed = set(point.get("observed") or []) | set(pb.get("observed") or [])
+    point["observed"] = sorted(observed)
+    expected = COMP_CONDITIONS.get(point.get("condition"))
+    if expected is not None:
+        point["covered"] = expected <= observed
+    return point
+
+
+def _merge_points_by_key(points_a, points_b, key_fn, merge_one):
+    by_key, order = {}, []
+    for p in points_a:
+        k = key_fn(p)
+        by_key[k] = dict(p)
+        order.append(k)
+    for p in points_b:
+        k = key_fn(p)
+        by_key[k] = merge_one(by_key[k], p) if k in by_key else dict(p)
+        if k not in by_key or k not in order:
+            if k not in order:
+                order.append(k)
+    return [by_key[k] for k in order]
+
+
+def _merge_order_points(points_a, la, points_b, lb):
+    """Union order points per node: a node is covered (exercised) if EITHER
+    replay observed a simultaneous driver change. Per-event details are kept
+    from both sources; tick numbers are per-replay, so events carry a source
+    label. Already-merged input keeps its existing event sources (idempotent).
+    """
+    by_node, out = {}, []
+    for label, points in ((la, points_a), (lb, points_b)):
+        for p in points:
+            node = p.get("node")
+            q = by_node.get(node)
+            if q is None:
+                q = {
+                    "id": f"order:{node}",
+                    "node": node,
+                    "drivers": p.get("drivers"),
+                    "possible_orders": p.get("possible_orders"),
+                    "covered": False,
+                    "events": [],
+                    "tp_command": p.get("tp_command"),
+                }
+                by_node[node] = q
+                out.append(q)
+            if q["tp_command"] is None:
+                q["tp_command"] = p.get("tp_command")
+            events = p.get("events")
+            if events is None and p.get("tick") is not None:
+                # legacy per-event format (pre per-node points)
+                events = [{
+                    "tick": p["tick"],
+                    "simultaneous_drivers": p.get("simultaneous_drivers") or [],
+                    "target_changed_same_tick": p.get("target_changed_same_tick"),
+                }]
+            for e in events or []:
+                e2 = dict(e)
+                e2.setdefault("source", label)
+                q["events"].append(e2)
+            if p.get("covered"):
+                q["covered"] = True
+    for q in out:
+        q["simultaneous_driver_ticks"] = [e["tick"] for e in q["events"]]
+        q["order"] = "intra-tick-unknown" if q["covered"] else None
+        q["note"] = (
+            "vanilla batches same-section updates per tick; intra-tick order "
+            "is not observable from packets"
+        ) if q["covered"] else (
+            "no two drivers changed on the same tick in either replay: order "
+            "semantics unexercised"
+        )
+        if q["covered"]:
+            q["tp_command"] = None
+    out.sort(key=lambda q: str(q.get("node") or ""))
+    return out
+
+
+def _merge_glitch(ga, gb, la, lb):
+    """Union of glitch-suppression records across two reports.
+
+    Suppressed samples are per-replay facts, not coverage: concatenate the
+    lists, tagging entries with their source when missing, and dedupe on
+    (source, node, tick, stage) so --into merges stay idempotent. Per-node
+    guard configs merge by node; a K disagreement between sources is kept
+    from the first report and flagged. Older reports without the section
+    merge as empty."""
+    ga = ga or {}
+    gb = gb or {}
+    out = {"settle_guard": {}, "clock_sync": {}, "suppressed": []}
+
+    sga, sgb = ga.get("settle_guard") or {}, gb.get("settle_guard") or {}
+    out["settle_guard"] = {
+        "enabled": bool(sga.get("enabled") or sgb.get("enabled")),
+        "mode": sga.get("mode", sgb.get("mode")),
+        "rule": sga.get("rule") or sgb.get("rule"),
+        "per_node": {},
+    }
+    per = dict(sga.get("per_node") or {})
+    for n, cfg in (sgb.get("per_node") or {}).items():
+        if n in per:
+            if per[n].get("K") != cfg.get("K"):
+                per[n]["warning"] = ("K differs between sources; kept "
+                                     f"{per[n].get('K')}")
+        else:
+            per[n] = dict(cfg)
+    out["settle_guard"]["per_node"] = per
+
+    csa, csb = ga.get("clock_sync") or {}, gb.get("clock_sync") or {}
+    out["clock_sync"] = {
+        "enabled": bool(csa.get("enabled") or csb.get("enabled")),
+        "active": bool(csa.get("active") or csb.get("active")),
+        "clock_events": (csa.get("clock_events") or 0)
+                        + (csb.get("clock_events") or 0),
+        "epoch_rule": csa.get("epoch_rule") or csb.get("epoch_rule"),
+    }
+
+    seen, merged = set(), []
+    for label, g in ((la, ga), (lb, gb)):
+        for e in g.get("suppressed") or []:
+            e2 = dict(e)
+            e2.setdefault("source", label)
+            key = (e2["source"], e2.get("node"), e2.get("tick"),
+                   e2.get("stage"))
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(e2)
+    merged.sort(key=lambda e: (str(e.get("node")), e.get("tick", 0),
+                               str(e.get("stage"))))
+    out["suppressed"] = merged
+    return out
+
+
+def _source_entry(label, origin, report):
+    meta = report.get("meta") or {}
+    entry = {
+        "label": label,
+        "total_ticks": meta.get("total_ticks"),
+        "nodes": meta.get("nodes"),
+    }
+    replay = meta.get("replay")
+    if isinstance(replay, dict) and replay.get("name"):
+        entry["replay"] = replay["name"]
+    if origin:
+        entry["origin"] = origin
+    return entry
+
+
+def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None):
+    """Union the coverage evidence of two reports for the same circuit."""
+    ma, mb = a.get("meta") or {}, b.get("meta") or {}
+    if ma.get("circuit") != mb.get("circuit"):
+        raise ValueError(
+            f"reports are for different circuits: {ma.get('circuit')!r} vs "
+            f"{mb.get('circuit')!r}")
+    # MCHPRS names every dump "redpiler_dump", so the circuit name cannot
+    # tell two designs apart: the RIL fingerprint is the real lineage check.
+    # Reports without a stamp (older/hand-written) skip it.
+    sha_a, sha_b = ma.get("ril_sha"), mb.get("ril_sha")
+    if sha_a and sha_b and sha_a != sha_b:
+        raise ValueError(
+            f"reports were computed from different RIL revisions "
+            f"({sha_a} vs {sha_b}): component ids may refer to different "
+            "blocks across the redesign -- start a fresh merge lineage "
+            "from the current RIL instead")
+    for rep, side in ((a, "first"), (b, "second")):
+        for p in rep.get("expression_cover_points") or []:
+            if "driver" in p:
+                raise ValueError(
+                    f"the {side} report uses the legacy per-driver expression "
+                    "format; regenerate reports before merging")
+
+    la = sanitize_label(label_a or source_label(a, "a"))
+    lb = sanitize_label(label_b or source_label(b, "b"))
+    if la == lb:
+        lb = lb + "-b"
+
+    comps_a = a.get("components") or {}
+    comps_b = b.get("components") or {}
+    comps = _merge_components(comps_a, comps_b, la, lb)
+    # per-node alignment gates: a source whose build drifted at a node
+    # cannot credit expression/comparator/order evidence there either
+    trust_a = {n: _source_trust(c)[0] for n, c in comps_a.items()}
+    trust_b = {n: _source_trust(c)[0] for n, c in comps_b.items()}
+    expr = _merge_points_by_key(
+        _gated_points(a.get("expression_cover_points") or [], trust_a,
+                      lambda p: p.get("node")),
+        _gated_points(b.get("expression_cover_points") or [], trust_b,
+                      lambda p: p.get("node")),
+        lambda p: p.get("node"), _merge_expr_point)
+    cmp_pts = _merge_points_by_key(
+        _gated_points(a.get("comparator_cover_points") or [], trust_a,
+                      lambda p: p.get("node")),
+        _gated_points(b.get("comparator_cover_points") or [], trust_b,
+                      lambda p: p.get("node")),
+        lambda p: p.get("id"), _merge_cmp_point)
+    order_pts = _merge_order_points(
+        _gated_points(a.get("update_order_points") or [], trust_a,
+                      lambda p: p.get("node")), la,
+        _gated_points(b.get("update_order_points") or [], trust_b,
+                      lambda p: p.get("node")), lb)
+    glitch = _merge_glitch(
+        a.get("glitch_suppression"), b.get("glitch_suppression"), la, lb)
+
+    stats = {}
+    for rep in (a, b):
+        for k, v in (rep.get("decode_stats") or {}).items():
+            stats[k] = stats.get(k, 0) + (v or 0)
+
+    summary = {
+        "unobserved_nodes": [
+            n for n, c in comps.items() if c.get("status") != "observed"
+        ],
+        # edge-level toggle coverage accumulated across sources (hits only
+        # from alignment-trusted evidence; denominator = every node)
+        "toggle_coverage": (
+            f"{sum(len(c.get('edges_hit') or []) for c in comps.values())}"
+            f"/{sum(len(c.get('edges_expected') or []) for c in comps.values())}"
+        ),
+        "toggle_edges_total": sum(len(c.get("edges_expected") or [])
+                                  for c in comps.values()),
+        "toggle_holes_total": sum(len(c.get("holes") or []) for c in comps.values()),
+        "expression_points_covered": (
+            f"{sum(1 for p in expr if p.get('covered'))}/{len(expr)}"),
+        "expression_cases_hit": (
+            f"{sum(len(p.get('cases_hit') or []) for p in expr)}"
+            f"/{sum(len(p.get('cases_expected') or []) for p in expr)}"),
+        "update_order_points": (
+            f"{sum(1 for p in order_pts if p.get('covered'))}/{len(order_pts)}"
+        ),
+        "comparator_points_covered": (
+            f"{sum(1 for p in cmp_pts if p.get('covered'))}/{len(cmp_pts)}"),
+        "glitches_suppressed": len(glitch.get("suppressed") or []),
+    }
+    return {
+        "meta": {
+            "tool": "mycelium-mvp",
+            "circuit": ma.get("circuit"),
+            "backend": ma.get("backend") or mb.get("backend"),
+            "nodes": len(comps),
+            "merged": True,
+            "sources": [
+                _source_entry(la, origin_a, a),
+                _source_entry(lb, origin_b, b),
+            ],
+        },
+        "decode_stats": stats,
+        "summary": summary,
+        "components": comps,
+        "expression_cover_points": expr,
+        "update_order_points": order_pts,
+        "comparator_cover_points": cmp_pts,
+        "glitch_suppression": glitch,
+    }
