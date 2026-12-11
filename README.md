@@ -21,10 +21,23 @@ python -m mycelium report ... --settle-guard 2      # uniform K=2 on every node
 python -m mycelium report ... --settle-guard off    # count every edge (glitches included)
 python -m mycelium report ... --clock-sync          # only set_time-aligned samples count
 
-# 4. merge coverage from a new replay into an existing report (updates it in place)
+# 3c. print a table of everything still missing: node, location, a /tp command
+#     to teleport to it, and the exact missing items (edges, vectors, pairs)
+python -m mycelium report ... --missing
+
+# 4. live mode: snoop the client<->server TCP connection instead of a replay.
+#    Needs sudo; start BEFORE the client connects. Refreshes the report file
+#    every 10s and appends every newly hit coverpoint to the hit log.
+#    Offline-mode (unencrypted) servers only -- MCHPRS qualifies.
+sudo python -m mycelium snoop --ril circuit.ril \
+    --server 127.0.0.1 --port 25565 --out live_report.json --hitlog hits.log
+#    --seconds N stops after N seconds; --iface overrides the capture
+#    interface (default lo0 for localhost, en0 otherwise)
+
+# 5. merge coverage from a new replay into an existing report (updates it in place)
 python -m mycelium report --ril circuit.ril --replay /path/to/replay2 --into report.json
 
-# 5. ... or merge two existing report JSONs
+# 6. ... or merge two existing report JSONs
 python -m mycelium merge reportA.json reportB.json --out merged.json
 ```
 
@@ -39,7 +52,20 @@ python tests/test_protocol.py
 python tests/test_e2e.py   # needs the blockdata table (step 1)
 python tests/test_merge.py
 python tests/test_glitch.py  # settle guard + clock sync
+python tests/test_gaps.py    # missing-coverage table
+python tests/test_capture.py # live capture: pcap/TCP/MC framing
+python tests/test_live.py    # live collector: report refresh + hit log
 ```
+
+Live capture (`snoop`) parses the Minecraft login/configuration/play state
+machines and the post-SetCompression zlib framing directly off the wire
+(packet IDs verified against MCHPRS `mc_data/packets.json`), so it needs no
+mods on the server. The hit log is append-only and resume-safe: restarting
+against an existing log never repeats a hit.
+
+Any packet decode failure aborts `report` before writing (a failure means the
+blockdata table or framing does not match the replay); `--allow-decode-failures`
+overrides. `--blockdata` defaults to the 1.21.8 table.
 
 ## MC versions
 

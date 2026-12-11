@@ -150,6 +150,120 @@ def build_fake_replay(dirpath, table):
     return dirpath
 
 
+def write_varlong(v):
+    out = bytearray()
+    u = v & ((1 << 64) - 1)
+    while True:
+        b = u & 0x7F
+        u >>= 7
+        out.append(b | (0x80 if u else 0))
+        if not u:
+            return bytes(out)
+
+
+def _write_container(dirpath, entries, protocol_version):
+    """entries: list of (action_index, payload); actions are the usual
+    [next_tick, game_packet] pair, matching build_fake_replay's layout."""
+    actions = ["flashback:action/next_tick", "flashback:action/game_packet"]
+    out = bytearray()
+    out += struct.pack(">I", MAGIC)
+    out += write_varint(len(actions))
+    for name in actions:
+        out += write_utf(name)
+    out += struct.pack(">i", 0)  # empty snapshot
+    for aid, payload in entries:
+        out += write_varint(aid)
+        out += struct.pack(">i", len(payload))
+        out += payload
+    dirpath.mkdir(parents=True, exist_ok=True)
+    (dirpath / "c0.flashback").write_bytes(bytes(out))
+    (dirpath / "meta.json").write_text(json.dumps({
+        "name": "fake",
+        "protocolVersion": protocol_version,
+        "chunks": {"c0.flashback": {"duration": 1}},
+    }))
+    return dirpath
+
+
+def test_default_blockdata_is_1218():
+    """Without --blockdata the CLI must default to the 1.21.8 table: a v1218
+    section packet (fixed 8-byte section pos, protocol>=772 layout) decodes
+    only under that table -- with the 1.20.4 default it would be a decode
+    failure (and, since the hard-fail gate, an abort)."""
+    # section (cx=48, cy=0, cz=16), one entry -> (780, 8, 257), state id 100
+    sec_pos = (48 << 42) | (16 << 20) | 0
+    entry = (100 << 12) | (12 << 8) | (1 << 4) | 1  # lx=12, ly=8, lz=1
+    body = (sec_pos.to_bytes(8, "big", signed=True)
+            + write_varint(1) + write_varlong(entry))
+    with tempfile.TemporaryDirectory() as tmp:
+        replay = _write_container(Path(tmp) / "replay", [(1, write_varint(77) + body)], 772)
+        out_json = Path(tmp) / "report.json"
+        sys.argv = ["mycelium", "report", "--ril", str(RIL_PATH),
+                    "--replay", str(replay), "--out", str(out_json)]
+        cli_main()  # no --blockdata: must default to the 1.21.8 table
+        data = json.loads(out_json.read_text())
+        assert data["decode_stats"]["packet_failures"] == 0, data["decode_stats"]
+        assert data["decode_stats"]["packet_ok"] == 1, data["decode_stats"]
+
+
+def test_missing_table_cli():
+    """--missing prints the gap table after the summary, with tp commands
+    and the wire's unproven 0->15 edge and the uncovered order point."""
+    import io
+    from contextlib import redirect_stdout
+    table = json.loads(TABLE_PATH.read_text())
+    with tempfile.TemporaryDirectory() as tmp:
+        replay = build_fake_replay(Path(tmp) / "replay", table)
+        out_json = Path(tmp) / "report.json"
+        sys.argv = ["mycelium", "report", "--ril", str(RIL_PATH),
+                    "--replay", str(replay), "--out", str(out_json),
+                    "--blockdata", str(TABLE_PATH), "--missing"]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli_main()
+        out = buf.getvalue()
+        assert "missing coverage" in out, out
+        # the fixture wire's proven-0->15 edge leaves 0->15 as a hole
+        assert "toggle: 0\u219215" in out, out
+        # node 4 is the only 2-driver merge; its order pair is uncovered
+        assert "order missing" in out and "first %" in out, out
+        # fully covered nodes (e.g. the levers, both edges hit) stay out
+        assert "%4" in out, out  # AND torch: expr/order gaps
+        assert out_json.exists()
+
+
+def test_decode_failure_aborts_report():
+    """Any packet decode failure aborts the run before the report is written;
+    --allow-decode-failures overrides and records the failure in the report."""
+    table = json.loads(TABLE_PATH.read_text())
+    with tempfile.TemporaryDirectory() as tmp:
+        replay = build_fake_replay(Path(tmp) / "replay", table)
+        # append a corrupt entry: block_update id with a truncated body
+        bad = write_varint(8) + b"\x00\x00\x00"  # 3 bytes: too short for pos
+        c0 = replay / "c0.flashback"
+        c0.write_bytes(c0.read_bytes()
+                       + write_varint(1) + struct.pack(">i", len(bad)) + bad)
+        out_json = Path(tmp) / "report.json"
+        base = ["mycelium", "report", "--ril", str(RIL_PATH),
+                "--replay", str(replay), "--out", str(out_json),
+                "--blockdata", str(TABLE_PATH)]
+        sys.argv = list(base)
+        try:
+            cli_main()
+        except SystemExit as e:
+            msg = str(e)
+            assert "failed to decode" in msg, msg
+            assert "short block_update payload" in msg, msg
+        else:
+            raise AssertionError("decode failure must abort the run")
+        assert not out_json.exists(), "no report may be written when decode fails"
+        # override: the report is written and the failure is recorded
+        sys.argv = list(base) + ["--allow-decode-failures"]
+        cli_main()
+        data = json.loads(out_json.read_text())
+        assert data["decode_stats"]["packet_failures"] == 1, data["decode_stats"]
+
+
 def test_comparator_conditions():
     """ORE-agreed comparator input conditions:
     A(=,!=)B, A(>,<=)B, A(=,!=)0, B(=,!=)0 — A = base inputs, B = side inputs."""
@@ -510,6 +624,9 @@ def main():
     test_update_order_exercised()
     test_order_pair_case_space()
     test_wall_torch_equivalence()
+    test_default_blockdata_is_1218()
+    test_decode_failure_aborts_report()
+    test_missing_table_cli()
     circuit = pick_circuit(parse_ril(RIL_PATH.read_text()))
 
     with tempfile.TemporaryDirectory() as tmp:

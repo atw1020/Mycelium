@@ -41,8 +41,14 @@ def cmd_report(args):
     # reports together, so one command accumulates a whole regression run
     report = None
     tl = None
+    decode_fail_details = []  # (replay name, tick, error) for the hard-fail message
+    replay_protocols = set()  # protocol_version values seen in replay metadata
     for replay_path in args.replay:
         meta, total_ticks, events = load_replay(replay_path)
+        if meta:
+            proto = meta.get("protocol_version", meta.get("protocolVersion"))
+            if proto is not None:
+                replay_protocols.add(proto)
 
         # --clock-sync: scan the stream for set_time packets up front; an
         # empty result means the replay carries no recognizable clock events
@@ -74,8 +80,11 @@ def cmd_report(args):
                                         args.section_layout)
                 tl.decode_ok += 1
                 tl.apply(tick, changes)
-            except ValueError:
+            except ValueError as exc:
                 tl.decode_fail += 1
+                if len(decode_fail_details) < 8:
+                    decode_fail_details.append(
+                        (Path(replay_path).name, tick, str(exc)))
 
         waivers = None
         if args.waivers:
@@ -112,6 +121,34 @@ def cmd_report(args):
             raise SystemExit(
                 f"[mycelium] folding {replay_path} into the report failed: "
                 f"{exc}")
+
+    # Hard-fail gate: an undecodable packet means the decoder's framing or
+    # world-table assumptions do not match this replay (e.g. a 1.20.4
+    # blockdata table against a 1.21.8 stream), and every coverage number
+    # computed from the rest of the stream would be silently wrong. Refuse
+    # to write the report; --allow-decode-failures overrides.
+    failures = report["decode_stats"]["packet_failures"]
+    if failures and not args.allow_decode_failures:
+        lines = [
+            f"[mycelium] ERROR: {failures} packet(s) failed to decode; not "
+            "writing a report from unreliable data "
+            "(--allow-decode-failures overrides):"
+        ]
+        for name, tick, err in decode_fail_details:
+            lines.append(f"  {name} tick {tick}: {err}")
+        tbl_proto = table.get("protocol")
+        mismatched = sorted(p for p in replay_protocols
+                            if tbl_proto is not None and p != tbl_proto)
+        if mismatched:
+            lines.append(
+                f"  replay metadata protocol={mismatched} but the blockdata "
+                f"table declares protocol={tbl_proto}: the table does not "
+                "match this replay -- pass the matching --blockdata "
+                "(mycelium/data/blocks_1_21_8.json for 1.21.x)")
+        else:
+            lines.append("  hint: try --packet-ids no, or --section-layout "
+                         "shift12 / shift32")
+        raise SystemExit("\n".join(lines))
 
     if args.into:
         into_path = Path(args.into)
@@ -180,6 +217,10 @@ def cmd_report(args):
         print(f"  note: {s['block_type_mismatches']} component(s) have stream "
               f"events at positions whose block type is not an acceptable "
               f"variant of the RIL type; see block_mismatches in the report")
+    if args.missing:
+        from .gaps import format_missing_table
+        print()
+        print(format_missing_table(report))
 
 
 def cmd_merge(args):
@@ -238,6 +279,25 @@ def cmd_gen_blockdata(args):
     mod.generate(args.mchprs, args.out)
 
 
+def cmd_snoop(args):
+    ril_text = Path(args.ril).read_text()
+    circuits = parse_ril(ril_text)
+    circuit = pick_circuit(circuits, args.circuit)
+    table = json.loads(Path(args.blockdata).read_text())
+    from .capture import TcpdumpSource
+    from .live import run_live
+    source = TcpdumpSource(port=args.port, server=args.server,
+                           iface=args.iface)
+    try:
+        run_live(circuit, table, source, args.out, args.hitlog,
+                 flush_interval=args.flush_interval, seconds=args.seconds,
+                 packet_ids=args.packet_ids,
+                 section_layout=args.section_layout,
+                 lineage_sha=ril_fingerprint(ril_text))
+    except RuntimeError as exc:
+        raise SystemExit(f"[mycelium] {exc}")
+
+
 def main():
     ap = argparse.ArgumentParser(prog="mycelium")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -256,8 +316,21 @@ def main():
                    help="existing report JSON to merge this replay's coverage into")
     r.add_argument(
         "--blockdata",
-        default=str(Path(__file__).parent / "data" / "blocks_1_20_4.json"),
+        default=str(Path(__file__).parent / "data" / "blocks_1_21_8.json"),
+        help="block state / packet id table for the replay's MC version "
+             "(default: 1.21.8; use blocks_1_20_4.json for 1.20.4 replays)",
     )
+    r.add_argument("--missing", action="store_true",
+                   help="print a table of every component that still owes "
+                        "coverage: node, type, location, a /tp command to "
+                        "teleport to it, and the exact missing items "
+                        "(toggle edges, expression vectors, order pairs, "
+                        "comparator conditions)")
+    r.add_argument("--allow-decode-failures", action="store_true",
+                   help="write the report even if some packets failed to "
+                        "decode; by default any decode failure aborts the "
+                        "run, since it usually means the wrong blockdata "
+                        "table for this replay")
     r.add_argument("--circuit", default="last", help="'last', 'first', index, or name")
     r.add_argument("--packet-ids", default="auto", choices=["auto", "yes", "no"])
     r.add_argument("--section-layout", default="auto",
@@ -286,6 +359,42 @@ def main():
                            "pass-through, clocked MCHPRS runs get clean "
                            "epoch sampling")
     r.set_defaults(func=cmd_report)
+
+    s = sub.add_parser(
+        "snoop",
+        help="live coverage: snoop the client<->server TCP connection, "
+             "refresh the report every --flush-interval seconds, and log "
+             "every newly hit coverpoint (needs sudo)")
+    s.add_argument("--ril", required=True)
+    s.add_argument("--server", default="127.0.0.1",
+                   help="server address the client connects to "
+                        "(default: 127.0.0.1)")
+    s.add_argument("--port", type=int, default=25565)
+    s.add_argument("--iface", default=None,
+                   help="capture interface (default: lo0 for localhost, "
+                        "en0 otherwise)")
+    s.add_argument("--out", default="live_report.json",
+                   help="report file rewritten every flush interval "
+                        "(default: live_report.json)")
+    s.add_argument("--hitlog", default="hits.log",
+                   help="append-only log of every newly hit coverpoint "
+                        "(default: hits.log; restarting resumes it)")
+    s.add_argument("--flush-interval", type=float, default=10.0,
+                   help="seconds between report refreshes (default: 10)")
+    s.add_argument("--seconds", type=float, default=None,
+                   help="stop after N seconds (default: run until Ctrl-C)")
+    s.add_argument("--blockdata",
+                   default=str(Path(__file__).parent / "data" / "blocks_1_21_8.json"),
+                   help="block state / packet id table for the server's MC "
+                        "version (default: 1.21.8)")
+    s.add_argument("--circuit", default="last",
+                   help="'last', 'first', index, or name")
+    s.add_argument("--packet-ids", default="auto",
+                   choices=["auto", "yes", "no"])
+    s.add_argument("--section-layout", default="auto",
+                   choices=["auto", "shift32", "shift12", "v1218",
+                            "v1218_fixpos"])
+    s.set_defaults(func=cmd_snoop)
 
     m = sub.add_parser("merge", help="merge two Mycelium reports (union of coverage)")
     m.add_argument("reports", nargs=2, help="two report JSON files (same circuit)")
