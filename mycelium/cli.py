@@ -293,7 +293,8 @@ def cmd_live(args):
                  flush_interval=args.flush_interval, seconds=args.seconds,
                  packet_ids=args.packet_ids,
                  section_layout=args.section_layout,
-                 lineage_sha=ril_fingerprint(ril_text))
+                 lineage_sha=ril_fingerprint(ril_text),
+                 debug_updates=args.debug_updates)
     except RuntimeError as exc:
         raise SystemExit(f"[mycelium] {exc}")
 
@@ -387,6 +388,11 @@ def main():
                    help="append-only log: every redstone component update, "
                         "every newly hit coverpoint, and session markers "
                         "(created at startup; restarting resumes it)")
+    s.add_argument("--debug-updates", action="store_true",
+                   help="debug: also echo every redstone component UPDATE "
+                        "line to stdout. They are ALWAYS recorded in "
+                        "--hitlog; off by default because they flood the "
+                        "output on busy builds")
     s.add_argument("--flush-interval", type=float, default=10.0,
                    help="seconds between report refreshes (default: 10)")
     s.add_argument("--seconds", type=float, default=None,

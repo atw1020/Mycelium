@@ -92,10 +92,12 @@ def session_line(path, text, clock=time.time):
         fh.write(f"# {_iso(clock())}  {text}\n")
 
 
-def append_updates(path, updates, clock=time.time):
+def append_updates(path, updates, clock=time.time, echo=False):
     """Append one UPDATE line per decoded redstone-component block change
-    (and echo to stdout). Updates are observations, not coverpoints: they
-    are never deduplicated and never counted as hits."""
+    to the hit log. Updates are observations, not coverpoints: they are
+    never deduplicated and never counted as hits. Echoing to stdout is a
+    debug feature (live --debug-updates): on a busy build the UPDATE firehose
+    buries the flush lines and HIT lines that actually matter."""
     stamp = _iso(clock())
     lines = []
     for tick, pos, name, old, new in updates:
@@ -108,7 +110,8 @@ def append_updates(path, updates, clock=time.time):
         with p.open("a") as fh:
             for line in lines:
                 fh.write(line + "\n")
-                print(line)
+                if echo:
+                    print(line)
     return lines
 
 
@@ -222,7 +225,7 @@ def _flush_line(report, collector, hits):
 def run_live(circuit, table, source, out_path, hitlog_path,
              flush_interval=10.0, seconds=None, packet_ids="auto",
              section_layout="auto", lineage_sha=None, status=print,
-             clock=time.time, no_traffic_after=15.0):
+             clock=time.time, no_traffic_after=15.0, debug_updates=False):
     """The live loop: drain `source.events()`, refresh the report every
     flush_interval seconds, stop after `seconds` (or on Ctrl-C).
 
@@ -292,7 +295,8 @@ def run_live(circuit, table, source, out_path, hitlog_path,
                 if redstone:
                     append_updates(collector.hitlog_path, [
                         (max(0, int(ev[0] * TICKS_PER_SECOND)), pos, name, old, new)
-                        for pos, old, new, name in redstone], clock)
+                        for pos, old, new, name in redstone], clock,
+                        echo=debug_updates)
             now = clock()
             if now >= next_flush or (deadline is not None
                                      and now >= deadline):
