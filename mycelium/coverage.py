@@ -786,7 +786,7 @@ def _component_structure(circuit, comp):
 
 
 def build_report(circuit, timeline, total_ticks, tp_style="auto",
-                 clock_ticks=None, settle_guard="auto"):
+                 clock_ticks=None, settle_guard="auto", waivers=None):
     # The timeline is shared across components, so per-component block
     # filtering happens here: re-apply would be wrong (world state would be
     # rebuilt per component). Instead the CLI applies everything and we flag
@@ -1165,7 +1165,36 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
     }
 
     total_nodes = len(comp_cov)
-    covered_expr = sum(1 for e in expression_points if e["covered"])
+    # coverage waivers: documented exclusions leave the obligation and the
+    # summary denominators (see mycelium/waivers.py)
+    waiver_audit = None
+    if waivers:
+        from .waivers import apply_waivers
+        waiver_audit = apply_waivers(comp_cov, expression_points,
+                                     order_points, comparator_points,
+                                     waivers)
+
+    covered_expr = sum(1 for e in expression_points
+                       if e["covered"] and not e.get("waived"))
+    # waived items leave every denominator (and are reported separately)
+    toggle_waived = sum(len(c.get("waived_edges") or [])
+                        for c in comp_cov.values())
+    expr_waived_points = sum(1 for p in expression_points if p.get("waived"))
+    expr_waived_cases = sum(len(p.get("waived_cases") or [])
+                            for p in expression_points)
+    order_waived_points = sum(1 for p in order_points if p.get("waived"))
+    order_waived_cases = sum(len(p.get("waived_cases") or [])
+                             for p in order_points)
+    cmp_waived_points = sum(1 for p in comparator_points if p.get("waived"))
+    edges_hit_total = sum(len(c["edges_hit"]) for c in comp_cov.values())
+    edges_expected_total = sum(len(c["edges_expected"])
+                               for c in comp_cov.values())
+    expr_cases_hit = sum(len(p["cases_hit"]) for p in expression_points)
+    expr_cases_total = sum(len(p["cases_expected"])
+                           for p in expression_points)
+    order_cases_hit = sum(len(p["cases_hit"]) for p in order_points)
+    order_cases_total = sum(len(p["cases_expected"])
+                            for p in order_points)
     return {
         "meta": {
             "tool": "mycelium-mvp",
@@ -1173,6 +1202,7 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
             "backend": circuit.backend,
             "total_ticks": total_ticks,
             "nodes": total_nodes,
+            **({"waivers": waiver_audit} if waiver_audit else {}),
         },
         "decode_stats": {
             "packet_ok": tl.decode_ok,
@@ -1188,29 +1218,35 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
             # the denominator covers EVERY node with a testable observable:
             # unobserved nodes contribute their expected edges as unhit
             # holes, so the ratio answers "how much of this have I tested?"
+            # waived items (documented exclusions) leave the denominator;
+            # the *_waived summary keys report them separately
             "toggle_coverage": (
-                f"{sum(len(c['edges_hit']) for c in comp_cov.values())}"
-                f"/{sum(len(c['edges_expected']) for c in comp_cov.values())}"
+                f"{edges_hit_total}/{edges_expected_total - toggle_waived}"
             ),
-            "toggle_edges_total": sum(len(c["edges_expected"])
-                                      for c in comp_cov.values()),
-            "expression_points_covered": f"{covered_expr}/{len(expression_points)}",
+            "toggle_edges_total": edges_expected_total,
+            "toggle_waived": toggle_waived,
+            "expression_points_covered": (
+                f"{covered_expr}/{len(expression_points) - expr_waived_points}"
+            ),
             "expression_cases_hit": (
-                f"{sum(len(p['cases_hit']) for p in expression_points)}"
-                f"/{sum(len(p['cases_expected']) for p in expression_points)}"
+                f"{expr_cases_hit}/{expr_cases_total - expr_waived_cases}"
             ),
+            "expression_waived_points": expr_waived_points,
+            "expression_waived_cases": expr_waived_cases,
             "update_order_points": (
                 f"{sum(1 for p in order_points if p['covered'])}"
-                f"/{len(order_points)}"
+                f"/{len(order_points) - order_waived_points}"
             ),
             "order_cases_hit": (
-                f"{sum(len(p['cases_hit']) for p in order_points)}"
-                f"/{sum(len(p['cases_expected']) for p in order_points)}"
+                f"{order_cases_hit}/{order_cases_total - order_waived_cases}"
             ),
+            "order_waived_points": order_waived_points,
+            "order_waived_cases": order_waived_cases,
             "comparator_points_covered": (
                 f"{sum(1 for p in comparator_points if p['covered'])}"
-                f"/{len(comparator_points)}"
+                f"/{len(comparator_points) - cmp_waived_points}"
             ),
+            "comparator_waived_points": cmp_waived_points,
             "glitches_suppressed": len(glitch_log),
             "position_alignment_warning": alignment_warning,
             "partial_alignment_note": partial_alignment_note,

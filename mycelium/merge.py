@@ -17,6 +17,8 @@ nothing -- they can neither add evidence nor erase previously merged
 coverage. The same gate applies to expression/comparator/order points via
 their node.
 """
+import json
+
 from .coverage import TYPE_TO_BLOCK, tp_command
 
 # ORE comparator condition outcomes; keep in sync with
@@ -187,7 +189,16 @@ def _merge_components(comp_a, comp_b, la, lb):
         for _label, side in ok_sides:
             for e in side.get("edges_hit") or []:
                 hit_edges.add(tuple(e))
-        edge_holes = expected_edges - hit_edges
+        # waived edges (documented exclusions) leave the obligation: they
+        # union across sources and are subtracted from edge_holes
+        waived_edges, seen_waived = [], set()
+        for _label, side in sides:
+            for e in side.get("waived_edges") or []:
+                te = tuple(e)
+                if te not in seen_waived:
+                    seen_waived.add(te)
+                    waived_edges.append(list(e))
+        edge_holes = expected_edges - hit_edges - seen_waived
         # per-edge provenance survives the merge: ticks are label-prefixed
         # (same convention as value_ticks) so "which tick proved this edge"
         # stays auditable against the originating replay
@@ -268,6 +279,8 @@ def _merge_components(comp_a, comp_b, la, lb):
                 merged["structure_sig"] = side["structure_sig"]
                 merged["drivers_resolved"] = side.get("drivers_resolved") or []
                 break
+        if waived_edges:
+            merged["waived_edges"] = sorted(waived_edges, key=str)
         out[name] = merged
     return out
 
@@ -284,8 +297,19 @@ def _merge_expr_point(pa, pb):
                | {tuple(v) for v in (pb.get("observed_vectors") or [])})
     point["cases_hit"] = [list(v) for v in sorted(hits)]
     point["observed_vectors"] = [list(v) for v in sorted(vectors)]
-    point["cases_missing"] = [list(v) for v in sorted(expected - hits)]
-    point["covered"] = expected <= hits
+    # waivers are positional (input-index vectors): they union across
+    # sources and leave the obligation; vectors are values, not ids, so no
+    # cross-design remap is needed
+    waived = ({tuple(v) for v in (pa.get("waived_cases") or [])}
+              | {tuple(v) for v in (pb.get("waived_cases") or [])})
+    if waived:
+        point["waived_cases"] = [list(v) for v in sorted(waived)]
+    required = expected - waived
+    point["cases_missing"] = [list(v) for v in sorted(required - hits)]
+    point["covered"] = bool(required) and required <= hits
+    point["waived"] = not required
+    if point["waived"]:
+        point["tp_command"] = None
     return point
 
 
@@ -293,8 +317,16 @@ def _merge_cmp_point(pa, pb):
     point = dict(pa)
     observed = set(point.get("observed") or []) | set(pb.get("observed") or [])
     point["observed"] = sorted(observed)
+    waived = (set(pa.get("waived_conditions") or [])
+              | set(pb.get("waived_conditions") or []))
+    if waived:
+        point["waived_conditions"] = sorted(waived)
+        if point.get("condition") in waived:
+            point["waived"] = True
+            point["covered"] = False
+            point["tp_command"] = None
     expected = COMP_CONDITIONS.get(point.get("condition"))
-    if expected is not None:
+    if expected is not None and not point.get("waived"):
         point["covered"] = expected <= observed
     return point
 
@@ -382,14 +414,28 @@ def _merge_order_points(points_a, la, points_b, lb):
             prev = {tuple(pr) for pr in q["cases_hit"]} | hit
             q["cases_hit"] = [list(pr) for pr in q["cases_expected"]
                               if tuple(pr) in prev]
-            q["covered"] = len(q["cases_hit"]) == len(q["cases_expected"])
+            # waived (first,last) pairs union across sources; coverage and
+            # missing cases are recomputed once, after the loop
+            wset = {tuple(pr) for pr in (p.get("waived_cases") or [])}
+            if wset:
+                cur = {tuple(pr) for pr in (q.get("waived_cases") or [])}
+                q["waived_cases"] = [
+                    list(pr) for pr in q["cases_expected"]
+                    if tuple(pr) in (cur | wset)]
     for q in out:
         hit = {tuple(pr) for pr in q["cases_hit"]}
-        q["cases_missing"] = [list(pr) for pr in q["cases_expected"]
+        wset = {tuple(pr) for pr in (q.get("waived_cases") or [])}
+        required = [pr for pr in q["cases_expected"] if tuple(pr) not in wset]
+        q["cases_missing"] = [list(pr) for pr in required
                               if tuple(pr) not in hit]
+        q["covered"] = bool(required) and not q["cases_missing"]
+        q["waived"] = not required
         q["simultaneous_driver_ticks"] = [e["tick"] for e in q["events"]]
         q["order"] = "intra-tick-unknown" if q["covered"] else None
         q["note"] = (
+            "order coverage waived for this node (see waived_cases and "
+            "meta.waivers for the justification)"
+        ) if q["waived"] else (
             "vanilla batches same-section updates per tick; intra-tick order "
             "is not observable from packets; cases are (first, last) driver "
             "pairs"
@@ -397,7 +443,7 @@ def _merge_order_points(points_a, la, points_b, lb):
             "no two drivers changed on the same tick in either replay: order "
             "semantics unexercised"
         )
-        if q["covered"]:
+        if q["covered"] or q["waived"]:
             q["tp_command"] = None
     out.sort(key=lambda q: str(q.get("node") or ""))
     return out
@@ -548,7 +594,8 @@ def _remap_source_points(a, id_map):
             continue
         cases = {}
         drop = False
-        for key in ("cases_expected", "cases_hit", "cases_missing"):
+        for key in ("cases_expected", "cases_hit", "cases_missing",
+                    "waived_cases"):
             v = p.get(key)
             if isinstance(v, list):
                 if any(x not in id_map for pr in v for x in pr):
@@ -687,33 +734,55 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
         for k, v in (rep.get("decode_stats") or {}).items():
             stats[k] = stats.get(k, 0) + (v or 0)
 
+    # waived items (documented exclusions) leave every denominator, same
+    # semantics as single reports; the *_waived keys report them separately
+    toggle_waived = sum(len(c.get("waived_edges") or [])
+                        for c in comps.values())
+    expr_waived_points = sum(1 for p in expr if p.get("waived"))
+    expr_waived_cases = sum(len(p.get("waived_cases") or []) for p in expr)
+    order_waived_points = sum(1 for p in order_pts if p.get("waived"))
+    order_waived_cases = sum(len(p.get("waived_cases") or [])
+                             for p in order_pts)
+    cmp_waived_points = sum(1 for p in cmp_pts if p.get("waived"))
     summary = {
         "unobserved_nodes": [
             n for n, c in comps.items() if c.get("status") != "observed"
         ],
         # edge-level toggle coverage accumulated across sources (hits only
-        # from alignment-trusted evidence; denominator = every node)
+        # from alignment-trusted evidence; denominator = every node minus
+        # waived edges)
         "toggle_coverage": (
             f"{sum(len(c.get('edges_hit') or []) for c in comps.values())}"
-            f"/{sum(len(c.get('edges_expected') or []) for c in comps.values())}"
+            f"/{sum(len(c.get('edges_expected') or []) for c in comps.values()) - toggle_waived}"
         ),
         "toggle_edges_total": sum(len(c.get("edges_expected") or [])
                                   for c in comps.values()),
+        "toggle_waived": toggle_waived,
         "toggle_holes_total": sum(len(c.get("holes") or []) for c in comps.values()),
         "expression_points_covered": (
-            f"{sum(1 for p in expr if p.get('covered'))}/{len(expr)}"),
+            f"{sum(1 for p in expr if p.get('covered'))}"
+            f"/{len(expr) - expr_waived_points}"),
         "expression_cases_hit": (
             f"{sum(len(p.get('cases_hit') or []) for p in expr)}"
-            f"/{sum(len(p.get('cases_expected') or []) for p in expr)}"),
+            f"/{sum(len(p.get('cases_expected') or []) for p in expr) - expr_waived_cases}"),
+
+        "expression_waived_points": expr_waived_points,
+        "expression_waived_cases": expr_waived_cases,
         "update_order_points": (
-            f"{sum(1 for p in order_pts if p.get('covered'))}/{len(order_pts)}"
+            f"{sum(1 for p in order_pts if p.get('covered'))}"
+            f"/{len(order_pts) - order_waived_points}"
         ),
         "order_cases_hit": (
             f"{sum(len(p.get('cases_hit') or []) for p in order_pts)}"
-            f"/{sum(len(p.get('cases_expected') or []) for p in order_pts)}"
+            f"/{sum(len(p.get('cases_expected') or []) for p in order_pts) - order_waived_cases}"
         ),
+
+        "order_waived_points": order_waived_points,
+        "order_waived_cases": order_waived_cases,
         "comparator_points_covered": (
-            f"{sum(1 for p in cmp_pts if p.get('covered'))}/{len(cmp_pts)}"),
+            f"{sum(1 for p in cmp_pts if p.get('covered'))}"
+            f"/{len(cmp_pts) - cmp_waived_points}"),
+        "comparator_waived_points": cmp_waived_points,
         "glitches_suppressed": len(glitch.get("suppressed") or []),
     }
     # alignment warnings must not vanish in a merge: carry a source's note
@@ -749,6 +818,22 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
     # still checked).
     merged_sha = f"cross:{sha_a}+{sha_b}" if cross else (sha_a or sha_b)
 
+    # waiver audit carry-forward: union both sides' records, deduped, so the
+    # merged report keeps every justification that shaped its numbers
+    wa_applied, wa_seen = [], set()
+    wa_unmatched, wa_warnings = [], []
+    for side in (a, b):
+        wa = (side.get("meta") or {}).get("waivers") or {}
+        for rec in wa.get("applied") or []:
+            key = json.dumps([rec.get("node"), rec.get("what"),
+                              rec.get("items"), rec.get("reason")],
+                             sort_keys=True, default=str)
+            if key not in wa_seen:
+                wa_seen.add(key)
+                wa_applied.append(rec)
+        wa_unmatched.extend(wa.get("unmatched") or [])
+        wa_warnings.extend(wa.get("warnings") or [])
+
     return {
         "meta": {
             "tool": "mycelium-mvp",
@@ -760,6 +845,10 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
             **({"cross_design": {"from": sha_a, "to": sha_b,
                                  "id_remap": id_map}} if cross else {}),
             **({"retired_components": retired_info} if retired_info else {}),
+            **({"waivers": {"applied": wa_applied,
+                            "unmatched": wa_unmatched,
+                            "warnings": wa_warnings}}
+               if (wa_applied or wa_unmatched or wa_warnings) else {}),
             "sources": sources,
         },
         "decode_stats": stats,

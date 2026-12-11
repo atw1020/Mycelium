@@ -290,6 +290,59 @@ Merge semantics:
   history in `meta.sources`, and merging an already-merged report is safe
   (existing event sources are preserved).
 
+## Waivers
+
+Not every coverage hole is a stimulus gap to close: some items are
+intentionally not exercised (order semantics verified in simulation,
+electrically degenerate input vectors, ...). A **waiver** is a documented,
+justified exclusion — the functional-safety pattern: waived items leave
+the obligation, are reported separately, and the ratio answers "how much
+of what remains to be tested have I tested?" instead of silently
+forgiving a hole. **A waiver without a `reason` is rejected at load time**
+— an unjustified exclusion is not a waiver.
+
+```bash
+python -m mycelium report --ril circuit.ril --replay replay --waivers waivers.json --out report.json
+```
+
+```json
+{"waivers": [
+  {"reason": "order semantics deferred to MCHPRS simulation verification",
+   "target": {"node": "1"},
+   "what": "order",          // toggle | expression | order | comparator | all
+   "items": "all",           // or an explicit list of edges / case vectors /
+                             // (first,last) pairs / conditions
+   "id": "order-sim",        // optional label
+   "author": "idw", "date": "2026-12-10"}
+]}
+```
+
+Semantics:
+
+- **Targeting is structural**, mirroring cross-design merges: name the
+  component by `node` — optionally with `structure_sig`, so a rewired or
+  moved component REFUSES the waiver instead of silently misapplying it —
+  and/or by exact `locs` (id-independent; survives re-dumps that renumber
+  nodes). Unresolvable targets are reported under `meta.waivers.unmatched`.
+- Waived items leave `holes` / `cases_missing` (components/points gain
+  `waived_edges` / `waived_cases` / `waived_conditions`), summary
+  denominators shrink by the waived counts (reported as `*_waived` summary
+  keys and `(N waived)` console annotations), and a point whose ENTIRE
+  obligation is waived is marked `waived: true` — excluded from both sides
+  of its ratio, never counted as covered. `missing_coverage` and `tp`
+  waypoints follow the reduced obligation.
+- Items that match nothing (a typo'd edge, a vector outside the case
+  space) produce a warning and are NOT silently waived; a waiver that
+  waived nothing is not recorded as applied.
+- **Merges preserve waivers**: waived lists union across sources, covered
+  flags recompute from the union, and the audit record
+  (`meta.waivers`: applied/unmatched/warnings, with reasons) carries
+  forward. Cross-design merges remap waived order pairs through the
+  structural `id_remap` and drop them when a driver was retired — a waiver
+  about the old wiring does not follow the component into a new design.
+- Waivers apply at `report` time (per replay, against that replay's RIL);
+  already-stamped reports keep their waiver annotations through merges.
+
 ## Known assumptions (verify against a real replay)
 
 - `ActionGamePacket` payload packet-id inclusion varies by MC version:

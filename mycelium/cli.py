@@ -77,8 +77,16 @@ def cmd_report(args):
             except ValueError:
                 tl.decode_fail += 1
 
+        waivers = None
+        if args.waivers:
+            from .waivers import load_waivers
+            try:
+                waivers = load_waivers(args.waivers)
+            except (ValueError, OSError) as exc:
+                raise SystemExit(f"[mycelium] waiver file error: {exc}")
         rep = build_report(circuit, tl, total_ticks, tp_style=args.tp_style,
-                           clock_ticks=clock_ticks, settle_guard=settle_guard)
+                           clock_ticks=clock_ticks, settle_guard=settle_guard,
+                           waivers=waivers)
         # lineage stamp: merges refuse to cross RIL revisions (see merge.py)
         rep["meta"]["ril_sha"] = ril_fingerprint(ril_text)
         if meta:
@@ -127,14 +135,27 @@ def cmd_report(args):
               f"sources ({labels})")
     s = report["summary"]
     d = report["decode_stats"]
+
+    def _waived(n):
+        return f" ({n} waived)" if n else ""
+
     print(f"[mycelium] wrote {out}")
-    print(f"  toggle edges:    {s.get('toggle_coverage', '?')}")
+    print(f"  toggle edges:    {s.get('toggle_coverage', '?')}"
+          f"{_waived(s.get('toggle_waived', 0))}")
     print(f"  expression:      {s['expression_points_covered']} merge nodes "
-          f"fully covered, {s['expression_cases_hit']} canonical input-case "
-          f"vectors")
+          f"fully covered{_waived(s.get('expression_waived_points', 0))}, "
+          f"{s['expression_cases_hit']} canonical input-case "
+          f"vectors{_waived(s.get('expression_waived_cases', 0))}")
     print(f"  order:           {s['update_order_points']} merge nodes "
-          f"fully covered, {s.get('order_cases_hit', '?')} (first,last) "
-          f"driver-pair cases")
+          f"fully covered{_waived(s.get('order_waived_points', 0))}, "
+          f"{s.get('order_cases_hit', '?')} (first,last) "
+          f"driver-pair cases{_waived(s.get('order_waived_cases', 0))}")
+    wa = (report.get("meta") or {}).get("waivers") or {}
+    for warn in wa.get("warnings") or []:
+        print(f"  waiver warning:  {warn}")
+    if wa.get("applied"):
+        print(f"  waivers:         {len(wa['applied'])} applied "
+              f"(see meta.waivers for reasons)")
     gs = report.get("glitch_suppression") or {}
     sg = gs.get("settle_guard") or {}
     cs = gs.get("clock_sync") or {}
@@ -179,13 +200,21 @@ def cmd_merge(args):
     out.write_text(json.dumps(merged, indent=2))
     labels = ", ".join(s["label"] for s in merged["meta"]["sources"])
     s = merged["summary"]
+
+    def _waived(n):
+        return f" ({n} waived)" if n else ""
+
     print(f"[mycelium] merged {labels} -> {out}")
-    print(f"  toggle edges:    {s.get('toggle_coverage', '?')}")
+    print(f"  toggle edges:    {s.get('toggle_coverage', '?')}"
+          f"{_waived(s.get('toggle_waived', 0))}")
     print(f"  expression:      {s['expression_points_covered']} points, "
-          f"{s['expression_cases_hit']} cases")
-    print(f"  comparator:      {s['comparator_points_covered']}")
+          f"{s['expression_cases_hit']} cases"
+          f"{_waived(s.get('expression_waived_cases', 0))}")
+    print(f"  comparator:      {s['comparator_points_covered']}"
+          f"{_waived(s.get('comparator_waived_points', 0))}")
     print(f"  order:           {s['update_order_points']} nodes, "
-          f"{s.get('order_cases_hit', '?')} (first,last) driver-pair cases")
+          f"{s.get('order_cases_hit', '?')} (first,last) "
+          f"driver-pair cases{_waived(s.get('order_waived_cases', 0))}")
 
 
 def cmd_dump_replay(args):
@@ -220,6 +249,9 @@ def main():
                         "replays and fold them into one report")
     r.add_argument("--out", default=None,
                    help="output path (default: report.json, or the --into file when merging)")
+    r.add_argument("--waivers", default=None,
+                   help="JSON waiver file: documented exclusions from "
+                        "coverage obligations (reason required)")
     r.add_argument("--into", default=None,
                    help="existing report JSON to merge this replay's coverage into")
     r.add_argument(
