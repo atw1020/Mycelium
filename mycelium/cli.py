@@ -377,8 +377,9 @@ def main():
                    help="report file rewritten every flush interval "
                         "(default: live_report.json)")
     s.add_argument("--hitlog", default="hits.log",
-                   help="append-only log of every newly hit coverpoint "
-                        "(default: hits.log; restarting resumes it)")
+                   help="append-only log: every redstone component update, "
+                        "every newly hit coverpoint, and session markers "
+                        "(created at startup; restarting resumes it)")
     s.add_argument("--flush-interval", type=float, default=10.0,
                    help="seconds between report refreshes (default: 10)")
     s.add_argument("--seconds", type=float, default=None,

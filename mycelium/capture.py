@@ -128,8 +128,14 @@ def tcp_segments(network, frame):
     elif network == DLT_NULL:
         if len(frame) < 4:
             return []
-        (family,) = struct.unpack(">I", frame[:4])
-        if family != socket.AF_INET:
+        # BSD loopback: the 4-byte PF_ family is in the CAPTURING machine's
+        # native byte order -- on macOS (arm64/x86_64) that is LITTLE-endian,
+        # so AF_INET arrives as 02 00 00 00, not 00 00 00 02. Accept either
+        # order; the IPv4 header that follows is self-describing (version
+        # nibble), so the family header's order does not affect parsing.
+        (family_be,) = struct.unpack(">I", frame[:4])
+        (family_le,) = struct.unpack("<I", frame[:4])
+        if socket.AF_INET not in (family_be, family_le):
             return []
         ip = frame[4:]
     elif network == DLT_RAW:
@@ -473,6 +479,10 @@ class TcpdumpSource:
             "lo0" if server in ("127.0.0.1", "localhost", "::1") else "en0")
         self.conns = {}
         self.proc = None
+        # capture diagnostics: how much tcpdump actually emitted, and how
+        # much of it survived IPv4/TCP parsing -- distinguishes "nothing on
+        # this interface" from "traffic arrives but the parser drops it"
+        self.stats = {"pcap_records": 0, "segments": 0, "linktype": None}
 
     def describe(self):
         return (f"tcp port {self.port} on {self.iface} "
@@ -530,7 +540,10 @@ class TcpdumpSource:
             for ts, frame in records:
                 if t0 is None:
                     t0 = ts
+                self.stats["pcap_records"] += 1
+                self.stats["linktype"] = framer.network
                 for seg in tcp_segments(framer.network, frame):
+                    self.stats["segments"] += 1
                     yield from self._feed_segment(ts - t0, *seg)
         rc = self.proc.poll()
         if rc not in (0, None):

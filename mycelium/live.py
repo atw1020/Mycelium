@@ -81,6 +81,17 @@ def is_redstone(name):
     return name in REDSTONE_COMPONENTS
 
 
+def session_line(path, text, clock=time.time):
+    """Append a `#`-prefixed session marker to the hit log, creating the
+    file if needed. Markers make the log exist from t=0 (an empty session
+    is distinguishable from one that never started) and delimit restarts;
+    load_hitlog ignores them -- both line regexes are timestamp-anchored."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a") as fh:
+        fh.write(f"# {_iso(clock())}  {text}\n")
+
+
 def append_updates(path, updates, clock=time.time):
     """Append one UPDATE line per decoded redstone-component block change
     (and echo to stdout). Updates are observations, not coverpoints: they
@@ -211,9 +222,13 @@ def _flush_line(report, collector, hits):
 def run_live(circuit, table, source, out_path, hitlog_path,
              flush_interval=10.0, seconds=None, packet_ids="auto",
              section_layout="auto", lineage_sha=None, status=print,
-             clock=time.time):
+             clock=time.time, no_traffic_after=15.0):
     """The live loop: drain `source.events()`, refresh the report every
-    flush_interval seconds, stop after `seconds` (or on Ctrl-C)."""
+    flush_interval seconds, stop after `seconds` (or on Ctrl-C).
+
+    `no_traffic_after`: after this many seconds with zero captured
+    packets, warn loudly once -- a silent listener is indistinguishable
+    from a broken one unless we say so."""
     collector = LiveCollector(
         circuit, table, out_path, hitlog_path,
         packet_ids=packet_ids, section_layout=section_layout,
@@ -222,8 +237,42 @@ def run_live(circuit, table, source, out_path, hitlog_path,
     status(f"[mycelium] listening on {describe()}: report -> {out_path}, "
            f"hits -> {hitlog_path}, flush every {flush_interval:g}s "
            "(Ctrl-C to stop)")
+    session_line(
+        hitlog_path,
+        f"session start: mycelium live on {describe()}, flush every "
+        f"{flush_interval:g}s, circuit {getattr(circuit, 'name', '?')}"
+        + (f", ril_sha {lineage_sha}" if lineage_sha else ""), clock)
     report, hits = collector.flush()
     status(_flush_line(report, collector, hits))
+    warned_no_traffic = False
+
+    def warn_if_silent():
+        nonlocal warned_no_traffic
+        if (not warned_no_traffic and no_traffic_after is not None
+                and clock() - collector.start >= no_traffic_after
+                and collector.tl.decode_ok + collector.tl.decode_fail == 0):
+            warned_no_traffic = True
+            stats = getattr(source, "stats", None) or {}
+            recs, segs = stats.get("pcap_records", 0), stats.get("segments", 0)
+            if recs and not segs:
+                wire = (f" Capture stats: {recs} packet(s) DID arrive on "
+                        f"this interface (linktype {stats.get('linktype')}), "
+                        "but none parsed as TCP/IPv4 -- this is a parser "
+                        "bug, please report it")
+            elif not recs:
+                wire = " Capture stats: 0 packets on this interface."
+            else:
+                wire = ""
+            status(f"[mycelium] WARNING: no packets captured on "
+                   f"{describe()} after {no_traffic_after:g}s. If the "
+                   "client has not connected yet, this is expected -- "
+                   "otherwise: (1) the client must connect AFTER 'mycelium "
+                   "live' starts, since the login handshake has to be "
+                   "captured to unwrap play packets; (2) --server/--port "
+                   "must match how the client actually connects (a remote "
+                   "server's traffic never appears on lo0 -- use "
+                   "--server and --iface)." + wire)
+
     deadline = clock() + seconds if seconds else None
     next_flush = clock() + flush_interval
     try:
@@ -247,6 +296,7 @@ def run_live(circuit, table, source, out_path, hitlog_path,
                                      and now >= deadline):
                 report, hits = collector.flush()
                 status(_flush_line(report, collector, hits))
+                warn_if_silent()
                 next_flush = now + flush_interval
                 if deadline is not None and now >= deadline:
                     break
@@ -257,8 +307,17 @@ def run_live(circuit, table, source, out_path, hitlog_path,
         if close:
             close()
     report, hits = collector.flush()
+    warn_if_silent()
+    zero = collector.tl.decode_ok + collector.tl.decode_fail == 0
     status(f"[mycelium] stopped: {collector.updates} report update(s), "
            f"{collector.tl.decode_ok} packet(s) decoded, "
            f"{collector.tl.decode_fail} failed, {len(collector.seen)} "
-           "hit(s) in the log")
+           "hit(s) in the log"
+           + (" -- NO PACKETS WERE CAPTURED" if zero else ""))
+    session_line(
+        hitlog_path,
+        f"session end: {collector.updates} report update(s), "
+        f"{collector.tl.decode_ok} packet(s) decoded, "
+        f"{collector.tl.decode_fail} failed, {len(collector.seen)} hit(s)",
+        clock)
     return report
