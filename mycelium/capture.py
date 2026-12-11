@@ -592,7 +592,14 @@ class TcpdumpSource:
 
     def _feed_segment(self, elapsed, src_ip, sport, dst_ip, dport,
                       seq, flags, payload):
-        key = (src_ip, sport, dst_ip, dport)
+        # Both directions of one TCP connection must share ONE
+        # ConnectionParser: the client->server and server->client segments
+        # carry swapped endpoints, so a raw 5-tuple key would split them
+        # into two parsers -- the cb parser would never see the client's
+        # login_acknowledged and could never leave the login state. Key by
+        # the sorted endpoint pair instead; ConnectionParser.feed routes
+        # each segment to the right direction by port.
+        key = tuple(sorted(((src_ip, sport), (dst_ip, dport))))
         conn = self.conns.get(key)
         if conn is None:
             if len(self.conns) >= self.MAX_CONNECTIONS:
