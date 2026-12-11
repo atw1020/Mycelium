@@ -363,8 +363,8 @@ class MCParser:
                 self.out.append(("meta",
                                  f"packet id {pid:#x} seen while in login "
                                  "state -- the capture likely started "
-                                 "after the client connected; restart snoop "
-                                 "before connecting"))
+                                 "after the client connected; restart "
+                                 "'mycelium live' before connecting"))
         elif self.state == "config":
             if pid == 0x03:  # finish_configuration
                 self.state = "play"
@@ -482,7 +482,7 @@ class TcpdumpSource:
         if hasattr(os, "geteuid") and os.geteuid() != 0:
             raise RuntimeError(
                 "packet capture needs root: re-run as "
-                "'sudo python -m mycelium snoop ...'")
+                "'sudo python -m mycelium live ...'")
         tcpdump = "/usr/sbin/tcpdump"
         if not os.path.exists(tcpdump):
             tcpdump = "tcpdump"

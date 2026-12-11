@@ -279,7 +279,7 @@ def cmd_gen_blockdata(args):
     mod.generate(args.mchprs, args.out)
 
 
-def cmd_snoop(args):
+def cmd_live(args):
     ril_text = Path(args.ril).read_text()
     circuits = parse_ril(ril_text)
     circuit = pick_circuit(circuits, args.circuit)
@@ -361,8 +361,8 @@ def main():
     r.set_defaults(func=cmd_report)
 
     s = sub.add_parser(
-        "snoop",
-        help="live coverage: snoop the client<->server TCP connection, "
+        "live",
+        help="live coverage: listen on the client<->server TCP connection, "
              "refresh the report every --flush-interval seconds, and log "
              "every newly hit coverpoint (needs sudo)")
     s.add_argument("--ril", required=True)
@@ -394,7 +394,7 @@ def main():
     s.add_argument("--section-layout", default="auto",
                    choices=["auto", "shift32", "shift12", "v1218",
                             "v1218_fixpos"])
-    s.set_defaults(func=cmd_snoop)
+    s.set_defaults(func=cmd_live)
 
     m = sub.add_parser("merge", help="merge two Mycelium reports (union of coverage)")
     m.add_argument("reports", nargs=2, help="two report JSON files (same circuit)")

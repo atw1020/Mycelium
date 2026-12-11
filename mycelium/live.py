@@ -171,7 +171,7 @@ def run_live(circuit, table, source, out_path, hitlog_path,
         packet_ids=packet_ids, section_layout=section_layout,
         lineage_sha=lineage_sha, clock=clock)
     describe = getattr(source, "describe", lambda: "packets")
-    status(f"[mycelium] snooping {describe()}: report -> {out_path}, "
+    status(f"[mycelium] listening on {describe()}: report -> {out_path}, "
            f"hits -> {hitlog_path}, flush every {flush_interval:g}s "
            "(Ctrl-C to stop)")
     report, hits = collector.flush()

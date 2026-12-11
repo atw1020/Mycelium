@@ -25,11 +25,11 @@ python -m mycelium report ... --clock-sync          # only set_time-aligned samp
 #     to teleport to it, and the exact missing items (edges, vectors, pairs)
 python -m mycelium report ... --missing
 
-# 4. live mode: snoop the client<->server TCP connection instead of a replay.
-#    Needs sudo; start BEFORE the client connects. Refreshes the report file
-#    every 10s and appends every newly hit coverpoint to the hit log.
-#    Offline-mode (unencrypted) servers only -- MCHPRS qualifies.
-sudo python -m mycelium snoop --ril circuit.ril \
+# 4. live mode: listen on the client<->server TCP connection instead of a
+#    replay. Needs sudo; start BEFORE the client connects. Refreshes the
+#    report file every 10s and appends every newly hit coverpoint to the
+#    hit log. Offline-mode (unencrypted) servers only -- MCHPRS qualifies.
+sudo python -m mycelium live --ril circuit.ril \
     --server 127.0.0.1 --port 25565 --out live_report.json --hitlog hits.log
 #    --seconds N stops after N seconds; --iface overrides the capture
 #    interface (default lo0 for localhost, en0 otherwise)
@@ -57,7 +57,7 @@ python tests/test_capture.py # live capture: pcap/TCP/MC framing
 python tests/test_live.py    # live collector: report refresh + hit log
 ```
 
-Live capture (`snoop`) parses the Minecraft login/configuration/play state
+Live capture (`live`) parses the Minecraft login/configuration/play state
 machines and the post-SetCompression zlib framing directly off the wire
 (packet IDs verified against MCHPRS `mc_data/packets.json`), so it needs no
 mods on the server. The hit log is append-only and resume-safe: restarting
