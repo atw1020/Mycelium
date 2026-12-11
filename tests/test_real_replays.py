@@ -95,7 +95,9 @@ def test_real_replay_all_nodes_observed():
     assert rep["summary"]["update_order_points"] == "0/1", rep["summary"]
     op = {p["node"]: p for p in rep["update_order_points"]}["1"]
     assert op["covered"] is False and op["events"] == [], op
-    assert op["possible_orders"] == 2, op  # 2 drivers -> 2! interleavings
+    # 2 drivers -> 2 (first, last) pair cases (== full orderings at N=2)
+    assert op["cases_expected"] == [["2", "3"], ["3", "2"]], op
+    assert op["cases_hit"] == [], op
     print("ok test_real_replay_all_nodes_observed")
 
 

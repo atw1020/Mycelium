@@ -132,7 +132,9 @@ def cmd_report(args):
     print(f"  expression:      {s['expression_points_covered']} merge nodes "
           f"fully covered, {s['expression_cases_hit']} canonical input-case "
           f"vectors")
-    print(f"  order points:    {s['update_order_points']}")
+    print(f"  order:           {s['update_order_points']} merge nodes "
+          f"fully covered, {s.get('order_cases_hit', '?')} (first,last) "
+          f"driver-pair cases")
     gs = report.get("glitch_suppression") or {}
     sg = gs.get("settle_guard") or {}
     cs = gs.get("clock_sync") or {}
@@ -182,7 +184,8 @@ def cmd_merge(args):
     print(f"  expression:      {s['expression_points_covered']} points, "
           f"{s['expression_cases_hit']} cases")
     print(f"  comparator:      {s['comparator_points_covered']}")
-    print(f"  order points:    {s['update_order_points']}")
+    print(f"  order:           {s['update_order_points']} nodes, "
+          f"{s.get('order_cases_hit', '?')} (first,last) driver-pair cases")
 
 
 def cmd_dump_replay(args):

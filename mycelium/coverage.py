@@ -14,7 +14,6 @@ Glitch suppression (two independent mechanisms, both optional):
 import hashlib
 import json
 from collections import defaultdict
-from math import factorial
 
 from .flashback import read_varint
 
@@ -988,10 +987,15 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
     # ---- update-order observation points ----
     # An order-SENSITIVE node is any merge node with >=2 distinct drivers:
     # when two of its drivers change on the SAME tick, the node's intermediate
-    # state can depend on update order. Coverage semantics: expected = every
-    # order-sensitive node (structural); hit = nodes where the replay actually
-    # exercised a simultaneous driver change. A circuit with no multi-driver
-    # merges has nothing to cover and reports 0/0.
+    # state can depend on update order. Coverage semantics: the case space of
+    # a node is every ordered (first, last) driver pair -- N(N-1) cases,
+    # NOT N! interleavings (identical to full orderings for merges of up to
+    # 3 drivers; beyond that, middle positions are indistinguishable from
+    # batched packets and N! explodes: 5 drivers -> 120 cases). Each
+    # same-tick event whose changed drivers number k exercises all k(k-1)
+    # ordered pairs among them; a node is covered when every pair has been
+    # exercised in both positions. A circuit with no multi-driver merges has
+    # nothing to cover and reports 0/0.
     # NOTE: vanilla batches same-section updates per tick into one
     # ClientboundSectionBlocksUpdatePacket, so the intra-tick ORDER is not
     # observable from the packet stream even when a simultaneity occurs --
@@ -1008,6 +1012,7 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
         if len(driver_locs) < 2:
             continue
         events = []
+        exercised_pairs = set()
         # drivers whose positions never appeared in any packet: a simultaneous
         # change involving them is undetectable, which explains a 0/N order
         # summary on circuits that plainly exercise simultaneity
@@ -1033,38 +1038,51 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
                     "tick": tick,
                     "simultaneous_drivers": changed_drivers,
                     "target_changed_same_tick": target_changed,
-                    # k drivers changed together -> k! possible intra-tick
-                    # interleavings the server may have processed them in
-                    "changed_orders": factorial(len(changed_drivers)),
                 })
-        exercised = bool(events)
-        n_drv = len(driver_locs)
+                # an event whose k drivers changed on the same tick admits
+                # every ordered (first, last) pair among them: k(k-1) cases
+                for i in changed_drivers:
+                    for j in changed_drivers:
+                        if i != j:
+                            exercised_pairs.add((i, j))
+        # (first, last) pair case space: N(N-1) cases instead of N!
+        # interleavings. For merges of up to 3 drivers this is identical to
+        # enumerating full orderings; beyond that, middle positions are not
+        # distinguishable from batched packet streams anyway, and N! grows
+        # out of reach quickly (5 drivers -> 120 cases, 6 -> 720).
+        all_drivers = sorted(driver_locs)
+        cases_expected = [[i, j] for i in all_drivers
+                          for j in all_drivers if i != j]
+        cases_hit = [pr for pr in cases_expected
+                     if tuple(pr) in exercised_pairs]
+        cases_missing = [pr for pr in cases_expected
+                         if tuple(pr) not in exercised_pairs]
+        covered = not cases_missing
         order_points.append({
             "id": f"order:{cname}",
             "node": cname,
-            "drivers": sorted(driver_locs),
+            "drivers": all_drivers,
             "drivers_unobserved": drivers_unobserved,
-            # worst-case interleaving space: all n drivers changing on the
-            # same tick admits n! processing orders (informational -- which
-            # order occurred is not observable from batched packets)
-            "possible_orders": factorial(n_drv),
+            "cases_expected": cases_expected,
+            "cases_hit": cases_hit,
+            "cases_missing": cases_missing,
             "simultaneous_driver_ticks": [e["tick"] for e in events],
             "events": events,
-            "covered": exercised,
-            "order": "intra-tick-unknown" if exercised else None,
-            "tp_command": None if exercised else tp_command(comp.locs, style),
+            "covered": covered,
+            "order": "intra-tick-unknown" if covered else None,
+            "tp_command": None if covered else tp_command(comp.locs, style),
             "note": (
                 "vanilla batches same-section updates per tick; which "
                 "intra-tick order occurred is not observable from packets "
-                "(each event lists k! possible orders for its k changed "
-                "drivers) -- verify this spot in simulation"
-            ) if exercised else (
+                "-- each same-tick event exercises every (first, last) "
+                "driver pair among its changed drivers; verify this spot "
+                "in simulation"
+            ) if events else (
                 f"no two drivers changed on the same tick during the replay: "
-                f"order semantics unexercised -- with {n_drv} drivers there "
-                f"are {n_drv}! = {factorial(n_drv)} same-tick interleavings "
-                f"to verify once exercised (the window is ~50ms -- hard to "
-                f"hit by hand; driver path-length skew or MCHPRS clocking "
-                f"can produce it)"
+                f"order semantics unexercised -- {len(cases_expected)} "
+                f"(first, last) driver-pair cases to cover (the simultaneity "
+                f"window is ~50ms -- hard to hit by hand; driver path-length "
+                f"skew or MCHPRS clocking can produce it)"
             ),
         })
 
@@ -1184,6 +1202,10 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
             "update_order_points": (
                 f"{sum(1 for p in order_points if p['covered'])}"
                 f"/{len(order_points)}"
+            ),
+            "order_cases_hit": (
+                f"{sum(len(p['cases_hit']) for p in order_points)}"
+                f"/{sum(len(p['cases_expected']) for p in order_points)}"
             ),
             "comparator_points_covered": (
                 f"{sum(1 for p in comparator_points if p['covered'])}"

@@ -103,23 +103,26 @@ merged (state ids differ).
 - **update order**: per-node cover points for **order-sensitive** nodes —
   merge nodes with >=2 distinct drivers, where a same-tick change of two
   drivers can make the node's intermediate state depend on update order.
-  Expected = every order-sensitive node (structural); hit = nodes where the
-  replay exercised a simultaneous driver change. A circuit with no multi-driver
-  merges reports `0/0` (nothing to cover); a circuit whose merge was never
-  exercised simultaneously reports e.g. `0/1` with a `/tp` to go try it (the
-  window is ~50ms — driver path-length skew or MCHPRS clocking can produce it).
+  A node's case space is every ordered **(first, last) driver pair** —
+  N(N-1) cases, not N! interleavings. For merges of up to 3 drivers this is
+  identical to enumerating full orderings; beyond that, middle positions are
+  indistinguishable from batched packets anyway and N! grows out of reach
+  quickly (5 drivers -> 120 cases, 6 -> 720). Each same-tick event whose
+  changed drivers number k exercises all k(k-1) ordered pairs among them;
+  a node is covered when every pair has been exercised in both positions
+  (`cases_expected` / `cases_hit` / `cases_missing` mirror the expression
+  points' schema). A circuit with no multi-driver merges reports `0/0`
+  (nothing to cover); an unexercised merge reports e.g. `0/1` nodes with a
+  `/tp` to go try it (the window is ~50ms — driver path-length skew or
+  MCHPRS clocking can produce it).
   NOTE: vanilla batches same-section updates per tick into one
   `ClientboundSectionBlocksUpdatePacket`, so the intra-tick ORDER is not
-  observable from packets even when a simultaneity occurs; exercised points
-  are flagged `intra-tick-unknown` — they mark spots to verify in simulation,
-  they do not prove the order was correct. The interleaving space is carried
-  as a count, not as per-permutation cover points (packets can't say which
-  interleaving the server processed, so those would be unhittable forever):
-  `possible_orders` = n! for n drivers (worst case, all change together);
-  each exercised event carries `changed_orders` = k! for its k changed
-  drivers. For commutative merges (lamp/OR, comparator/max, torch "any
-  powered") the tick-boundary outcome is usually order-independent; order
-  matters when quench timing, pulses, or memory are involved.
+  observable from packets even when a simultaneity occurs; covered points
+  are flagged `intra-tick-unknown` — they mark spots to verify in
+  simulation, they do not prove the order was correct. For commutative
+  merges (lamp/OR, comparator/max, torch "any powered") the tick-boundary
+  outcome is usually order-independent; order matters when quench timing,
+  pulses, or memory are involved.
 
 ## Glitch suppression
 
@@ -216,12 +219,15 @@ untouched (they flag simultaneity, not value evidence).
                            // a simultaneity involving them is undetectable,
                            // which explains a 0/N order summary
                            "drivers_unobserved": [],
-                           "possible_orders": 2,   // n! = 2! interleavings
+                           // case space = every ordered (first, last) driver
+                           // pair: N(N-1) cases, not N! interleavings
+                           "cases_expected": [["5", "7"], ["7", "5"]],
+                           "cases_hit": [], "cases_missing": [["5", "7"], ["7", "5"]],
                            "covered": false, "events": [],
                            "simultaneous_driver_ticks": [],
                            "tp_command": "/tp 116.5 8.5 111.5", ...}],
   // an exercised event: {"tick": 6, "simultaneous_drivers": ["5", "7"],
-  //                      "target_changed_same_tick": true, "changed_orders": 2},
+  //                      "target_changed_same_tick": true},
   "comparator_cover_points": [{"id": "cmp:7:a_eq_b", "condition": "a_eq_b",
                                "mode": "compare", "observed": ["eq", "neq"],
                                "covered": true, "tp_command": "/tp @s ..."}]

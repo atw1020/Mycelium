@@ -415,6 +415,47 @@ def test_merge_ril_lineage():
     print("ok test_merge_ril_lineage")
 
 
+def test_merge_order_pair_cases():
+    """Order merges union (first, last) pairs across sources: a node is
+    covered only when EVERY driver pair has been exercised in both
+    positions. Two partial events leave the cross pairs visibly missing;
+    a later full event completes the space."""
+    drivers = ["5", "7", "8"]
+    all_pairs = [[i, j] for i in drivers for j in drivers if i != j]
+
+    def point(changed, tick):
+        hit = [[i, j] for i in changed for j in changed if i != j]
+        missing = [p for p in all_pairs if p not in hit]
+        return {"id": "order:4", "node": "4", "drivers": drivers,
+                "cases_expected": all_pairs, "cases_hit": hit,
+                "cases_missing": missing, "covered": not missing,
+                "events": [{"tick": tick,
+                            "simultaneous_drivers": changed,
+                            "target_changed_same_tick": True}],
+                "simultaneous_driver_ticks": [tick],
+                "tp_command": None if not missing else "/tp @s 1.5 2.5 3.5"}
+
+    ra = make_report(replay="A", order=[point(["5", "7"], 3)])
+    rb = make_report(replay="B", order=[point(["7", "8"], 5)])
+    m = merge_reports(ra, rb)
+    op = m["update_order_points"][0]
+    assert op["covered"] is False, op
+    assert op["cases_missing"] == [["5", "8"], ["8", "5"]], op
+    assert len(op["cases_hit"]) == 4, op
+    assert {e["source"] for e in op["events"]} == {"A", "B"}, op
+    assert m["summary"]["order_cases_hit"] == "4/6", m["summary"]
+    assert op["tp_command"] is not None  # incomplete: keep the waypoint
+
+    # a source whose event exercises all pairs completes the space
+    rc = make_report(replay="C", order=[point(drivers, 9)])
+    m2 = merge_reports(m, rc)
+    op2 = m2["update_order_points"][0]
+    assert op2["covered"] is True, op2
+    assert op2["cases_missing"] == [] and op2["tp_command"] is None, op2
+    assert m2["summary"]["order_cases_hit"] == "6/6", m2["summary"]
+    print("ok test_merge_order_pair_cases")
+
+
 def test_merge_cross_design():
     """Cross-revision merges carry coverage STRUCTURALLY, not by id.
 

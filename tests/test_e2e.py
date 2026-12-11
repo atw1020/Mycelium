@@ -373,9 +373,10 @@ circuit @pol {
 
 def test_update_order_exercised():
     """A same-tick change of two drivers of a merge node exercises the
-    node's order point: covered flips to true, the event is recorded with
-    its k! interleaving count, and the intra-tick order stays flagged
-    unknown (batched packets can't reveal which order the server used)."""
+    node's order point: the event exercises every (first, last) pair among
+    its changed drivers, covered flips to true, and the intra-tick order
+    stays flagged unknown (batched packets can't reveal which order the
+    server used)."""
     table = json.loads(TABLE_PATH.read_text())
     src = """
 circuit @ord {
@@ -404,13 +405,53 @@ circuit @ord {
     op = {p["node"]: p for p in rep["update_order_points"]}["m"]
     assert op["covered"] is True, op
     assert op["order"] == "intra-tick-unknown", op
-    assert op["possible_orders"] == 2, op       # 2 drivers -> 2! orders
+    # 2-driver merge: the (first, last) pair space IS the full ordering
+    # (2 cases -- N(N-1) coincides with N! for merges of up to 3 drivers)
+    assert op["cases_expected"] == [["a", "b"], ["b", "a"]], op
+    assert op["cases_hit"] == [["a", "b"], ["b", "a"]], op
+    assert op["cases_missing"] == [], op
     assert len(op["events"]) == 1 and op["events"][0]["tick"] == 1, op
     ev = op["events"][0]
     assert sorted(ev["simultaneous_drivers"]) == ["a", "b"], ev
-    assert ev["changed_orders"] == 2, ev        # k! = 2! for k=2 changed
     assert op["tp_command"] is None             # exercised: nothing to go do
     print("ok test_update_order_exercised")
+
+
+def test_order_pair_case_space():
+    """A 4-driver merge's case space is the O(N^2) (first, last) pair set
+    (12 cases), not 4! interleavings (24): one same-tick event of three
+    drivers exercises the 6 pairs among them, and the pair-with-d half
+    stays visibly uncovered. Node-level 'any simultaneity' semantics would
+    have called this covered."""
+    table = json.loads(TABLE_PATH.read_text())
+    src = """
+circuit @ord4 {
+  %m = torch false, [%a:0, %b:0, %c:0, %d:0]  # Loc: (10, 8, 10)
+  %a = torch false, [%w:1]  # Loc: (11, 8, 9)
+  %b = torch false, [%w:1]  # Loc: (11, 8, 10)
+  %c = torch false, [%w:1]  # Loc: (11, 8, 11)
+  %d = torch false, [%w:1]  # Loc: (11, 8, 12)
+  %w = lever false          # Loc: (12, 8, 10)
+}
+"""
+    circuit = pick_circuit(parse_ril(src))
+    lit = find_state(table, "minecraft:redstone_torch", lit="true")
+    tl = WorldTimeline(table)
+    # t0: first-seen packets for a, b, c on the SAME tick (block updates
+    # only fire on change, so first-seen counts as a transition); d silent
+    tl.apply(0, [((11, 8, 9), lit), ((11, 8, 10), lit), ((11, 8, 11), lit)])
+    rep = build_report(circuit, tl, 1)
+    op = {p["node"]: p for p in rep["update_order_points"]}["m"]
+    drivers = ["a", "b", "c", "d"]
+    expected = [[i, j] for i in drivers for j in drivers if i != j]
+    assert len(op["cases_expected"]) == 12, op["cases_expected"]
+    assert op["cases_expected"] == expected, op["cases_expected"]
+    assert len(op["cases_hit"]) == 6 and len(op["cases_missing"]) == 6, op
+    assert op["covered"] is False, op
+    assert "d" in op["drivers_unobserved"], op
+    assert rep["summary"]["order_cases_hit"] == "6/12", rep["summary"]
+    assert op["tp_command"] is not None  # not covered: stimulus still wanted
+    print("ok test_order_pair_case_space")
 
 
 def test_wall_torch_equivalence():
@@ -467,6 +508,7 @@ def main():
     test_toggle_edge_semantics()
     test_order_point_first_seen_simultaneity()
     test_update_order_exercised()
+    test_order_pair_case_space()
     test_wall_torch_equivalence()
     circuit = pick_circuit(parse_ril(RIL_PATH.read_text()))
 
@@ -516,8 +558,10 @@ def main():
         op = report["update_order_points"][0]
         assert op["node"] == "4" and op["covered"] is False and op["events"] == []
         assert op["tp_command"] == "/tp 116.5 8.5 111.5"
-        # 2 drivers -> 2! = 2 same-tick interleavings (informational)
-        assert op["possible_orders"] == 2, op
+        # 2 drivers -> 2 (first, last) pair cases, none exercised
+        assert op["cases_expected"] == [["5", "7"], ["7", "5"]], op
+        assert op["cases_hit"] == [] and op["covered"] is False, op
+        assert op["cases_missing"] == [["5", "7"], ["7", "5"]], op
 
         # TP commands for components missing coverage
         rep0 = report["components"]["0"]  # unobserved repeater

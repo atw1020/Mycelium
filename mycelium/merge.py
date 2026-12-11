@@ -314,11 +314,23 @@ def _merge_points_by_key(points_a, points_b, key_fn, merge_one):
     return [by_key[k] for k in order]
 
 
+def _order_pairs_from(drivers):
+    """Every ordered (first, last) driver pair over a driver list/dict."""
+    ids = list(drivers) if isinstance(drivers, (dict, list)) else []
+    return [[i, j] for i in ids for j in ids if i != j]
+
+
 def _merge_order_points(points_a, la, points_b, lb):
-    """Union order points per node: a node is covered (exercised) if EITHER
-    replay observed a simultaneous driver change. Per-event details are kept
-    from both sources; tick numbers are per-replay, so events carry a source
-    label. Already-merged input keeps its existing event sources (idempotent).
+    """Union order points per node at (first, last) pair granularity.
+
+    A node's case space is every ordered (first, last) driver pair
+    (N(N-1) cases, not N! interleavings): an event whose k drivers changed
+    on the same tick exercises all k(k-1) ordered pairs among them, and a
+    node is covered only when EVERY pair has been exercised in both
+    positions. Evidence is unioned across sources (per-event details keep
+    their source labels; tick numbers are per-replay). Expected cases come
+    from the sources when stored, else derive from the driver list -- so
+    legacy/hand-written points without case fields still merge correctly.
     """
     by_node, out = {}, []
     for label, points in ((la, points_a), (lb, points_b)):
@@ -326,17 +338,25 @@ def _merge_order_points(points_a, la, points_b, lb):
             node = p.get("node")
             q = by_node.get(node)
             if q is None:
+                expected = (p.get("cases_expected")
+                            or _order_pairs_from(p.get("drivers")))
                 q = {
                     "id": f"order:{node}",
                     "node": node,
                     "drivers": p.get("drivers"),
-                    "possible_orders": p.get("possible_orders"),
+                    "cases_expected": [list(pr) for pr in expected],
+                    "cases_hit": [],
                     "covered": False,
                     "events": [],
                     "tp_command": p.get("tp_command"),
                 }
                 by_node[node] = q
                 out.append(q)
+            else:
+                stored = p.get("cases_expected")
+                if stored and [list(pr) for pr in stored] != q["cases_expected"]:
+                    q["warning"] = ("cases_expected differs between sources; "
+                                    "kept first")
             if q["tp_command"] is None:
                 q["tp_command"] = p.get("tp_command")
             events = p.get("events")
@@ -347,19 +367,33 @@ def _merge_order_points(points_a, la, points_b, lb):
                     "simultaneous_drivers": p.get("simultaneous_drivers") or [],
                     "target_changed_same_tick": p.get("target_changed_same_tick"),
                 }]
+            hit = {tuple(pr) for pr in (p.get("cases_hit") or [])}
             for e in events or []:
                 e2 = dict(e)
                 e2.setdefault("source", label)
                 q["events"].append(e2)
-            if p.get("covered"):
-                q["covered"] = True
+                sd = e2.get("simultaneous_drivers") or []
+                hit |= {(i, j) for i in sd for j in sd if i != j}
+            if p.get("covered") and not (events or p.get("cases_hit")):
+                # legacy/hand-written point asserting coverage without
+                # per-event detail: credit the full pair space, so a merged
+                # report never scores below a source
+                hit |= {tuple(pr) for pr in q["cases_expected"]}
+            prev = {tuple(pr) for pr in q["cases_hit"]} | hit
+            q["cases_hit"] = [list(pr) for pr in q["cases_expected"]
+                              if tuple(pr) in prev]
+            q["covered"] = len(q["cases_hit"]) == len(q["cases_expected"])
     for q in out:
+        hit = {tuple(pr) for pr in q["cases_hit"]}
+        q["cases_missing"] = [list(pr) for pr in q["cases_expected"]
+                              if tuple(pr) not in hit]
         q["simultaneous_driver_ticks"] = [e["tick"] for e in q["events"]]
         q["order"] = "intra-tick-unknown" if q["covered"] else None
         q["note"] = (
             "vanilla batches same-section updates per tick; intra-tick order "
-            "is not observable from packets"
-        ) if q["covered"] else (
+            "is not observable from packets; cases are (first, last) driver "
+            "pairs"
+        ) if q["covered"] or q["events"] else (
             "no two drivers changed on the same tick in either replay: order "
             "semantics unexercised"
         )
@@ -512,7 +546,19 @@ def _remap_source_points(a, id_map):
             events.append(e2)
         if events is None:
             continue
+        cases = {}
+        drop = False
+        for key in ("cases_expected", "cases_hit", "cases_missing"):
+            v = p.get(key)
+            if isinstance(v, list):
+                if any(x not in id_map for pr in v for x in pr):
+                    drop = True
+                    break
+                cases[key] = [[id_map[x] for x in pr] for pr in v]
+        if drop:
+            continue
         q = dict(p)
+        q.update(cases)
         q["node"] = id_map[node]
         q["drivers"] = ndrv
         q["events"] = events
@@ -661,6 +707,10 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
             f"/{sum(len(p.get('cases_expected') or []) for p in expr)}"),
         "update_order_points": (
             f"{sum(1 for p in order_pts if p.get('covered'))}/{len(order_pts)}"
+        ),
+        "order_cases_hit": (
+            f"{sum(len(p.get('cases_hit') or []) for p in order_pts)}"
+            f"/{sum(len(p.get('cases_expected') or []) for p in order_pts)}"
         ),
         "comparator_points_covered": (
             f"{sum(1 for p in cmp_pts if p.get('covered'))}/{len(cmp_pts)}"),
