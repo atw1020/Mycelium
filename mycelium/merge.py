@@ -261,6 +261,13 @@ def _merge_components(comp_a, comp_b, la, lb):
             (side.get("tp_command") for _label, side in sides
              if side.get("tp_command")),
             tp_command(locs))
+        # structural identity must survive merges: the next generation's
+        # merge (possibly cross-revision) verifies carryover by signature
+        for _label, side in sides:
+            if side.get("structure_sig"):
+                merged["structure_sig"] = side["structure_sig"]
+                merged["drivers_resolved"] = side.get("drivers_resolved") or []
+                break
         out[name] = merged
     return out
 
@@ -433,23 +440,133 @@ def _source_entry(label, origin, report):
     return entry
 
 
+def _structure_index(comps):
+    """structure_sig -> component name; signatures shared by more than one
+    component map to None (ambiguous identity: not mergeable)."""
+    by_sig = {}
+    for name, comp in (comps or {}).items():
+        sig = (comp or {}).get("structure_sig")
+        if sig:
+            by_sig.setdefault(sig, []).append(name)
+    return {sig: (names[0] if len(names) == 1 else None)
+            for sig, names in by_sig.items()}
+
+
+def _remap_source_points(a, id_map):
+    """Re-key a source's cover points into the merge target's id space.
+
+    Across RIL revisions node ids are per-dump; the structural match (see
+    _structure_index) establishes which old node IS which new node. A point
+    survives only if its node AND every driver it references map to
+    current-design components: vectors/order events sampled through a block
+    that is no longer a driver describe the old wiring, and a point for a
+    retired node asks a question the current design no longer has."""
+    expr, cmp_pts, order = [], [], []
+    for p in a.get("expression_cover_points") or []:
+        node = p.get("node")
+        drivers = p.get("inputs") or []
+        if node not in id_map or any(d not in id_map for d in drivers):
+            continue
+        q = dict(p)
+        q["node"] = id_map[node]
+        q["inputs"] = [id_map[d] for d in drivers]
+        if str(q.get("id") or "").startswith("expr:"):
+            q["id"] = "expr:" + str(q["node"])
+        expr.append(q)
+    for p in a.get("comparator_cover_points") or []:
+        node = p.get("node")
+        if node not in id_map:
+            continue
+        q = dict(p)
+        q["node"] = id_map[node]
+        pid = str(q.get("id") or "")
+        if pid.startswith("cmp:"):
+            parts = pid.split(":", 2)
+            if len(parts) == 3:
+                q["id"] = f"cmp:{q['node']}:{parts[2]}"
+        cmp_pts.append(q)
+    for p in a.get("update_order_points") or []:
+        node = p.get("node")
+        if node not in id_map:
+            continue
+        drivers = p.get("drivers")
+        if isinstance(drivers, dict):
+            if any(d not in id_map for d in drivers):
+                continue
+            ndrv = {id_map[d]: v for d, v in drivers.items()}
+        elif isinstance(drivers, list):
+            if any(d not in id_map for d in drivers):
+                continue
+            ndrv = [id_map[d] for d in drivers]
+        else:
+            ndrv = drivers
+        events = []
+        for e in p.get("events") or []:
+            e2 = dict(e)
+            sd = e2.get("simultaneous_drivers")
+            if isinstance(sd, list):
+                if any(d not in id_map for d in sd):
+                    events = None
+                    break
+                e2["simultaneous_drivers"] = [id_map[d] for d in sd]
+            events.append(e2)
+        if events is None:
+            continue
+        q = dict(p)
+        q["node"] = id_map[node]
+        q["drivers"] = ndrv
+        q["events"] = events
+        if isinstance(q.get("drivers_unobserved"), list):
+            q["drivers_unobserved"] = [
+                id_map.get(d, d) for d in q["drivers_unobserved"]]
+        if str(q.get("id") or "").startswith("order:"):
+            q["id"] = "order:" + str(q["node"])
+        order.append(q)
+    return expr, cmp_pts, order
+
+
+def _remap_glitch(g, id_map):
+    """Node-remap a source's glitch log for cross-design merges; entries for
+    retired nodes are dropped (their audit trail described the old design)."""
+    out = dict(g or {})
+    sup = []
+    for e in (g or {}).get("suppressed") or []:
+        node = e.get("node")
+        if node is not None and node not in id_map:
+            continue
+        e2 = dict(e)
+        if node is not None:
+            e2["node"] = id_map[node]
+        sup.append(e2)
+    out["suppressed"] = sup
+    sg = dict(out.get("settle_guard") or {})
+    sg["per_node"] = {id_map[n]: c for n, c in
+                      (sg.get("per_node") or {}).items() if n in id_map}
+    out["settle_guard"] = sg
+    return out
+
+
 def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None):
-    """Union the coverage evidence of two reports for the same circuit."""
+    """Union the coverage evidence of two reports for the same circuit.
+
+    Within one RIL revision, components are matched by id. Across revisions
+    (different RIL fingerprints) ids are meaningless -- the same physical
+    torch can be %1 in one dump and %3 in the next -- so components are
+    matched STRUCTURALLY: coverage carries over only when two components
+    have identical type, positions, and resolved drivers (structure_sig).
+    Position identity alone is not enough: the same torch at the same
+    coordinates can be rewired, and evidence from the old wiring describes
+    a different component."""
     ma, mb = a.get("meta") or {}, b.get("meta") or {}
-    if ma.get("circuit") != mb.get("circuit"):
-        raise ValueError(
-            f"reports are for different circuits: {ma.get('circuit')!r} vs "
-            f"{mb.get('circuit')!r}")
     # MCHPRS names every dump "redpiler_dump", so the circuit name cannot
     # tell two designs apart: the RIL fingerprint is the real lineage check.
     # Reports without a stamp (older/hand-written) skip it.
     sha_a, sha_b = ma.get("ril_sha"), mb.get("ril_sha")
-    if sha_a and sha_b and sha_a != sha_b:
+    cross = bool(sha_a and sha_b and sha_a != sha_b)
+    if not cross and ma.get("circuit") != mb.get("circuit"):
         raise ValueError(
-            f"reports were computed from different RIL revisions "
-            f"({sha_a} vs {sha_b}): component ids may refer to different "
-            "blocks across the redesign -- start a fresh merge lineage "
-            "from the current RIL instead")
+            f"reports are for different circuits: {ma.get('circuit')!r} vs "
+            f"{mb.get('circuit')!r}")
     for rep, side in ((a, "first"), (b, "second")):
         for p in rep.get("expression_cover_points") or []:
             if "driver" in p:
@@ -464,28 +581,60 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
 
     comps_a = a.get("components") or {}
     comps_b = b.get("components") or {}
+    id_map, retired_info = {}, []
+    if cross:
+        unsigned = sorted({n for n, c in list(comps_a.items()) + list(comps_b.items())
+                           if not (c or {}).get("structure_sig")})
+        if unsigned:
+            raise ValueError(
+                f"reports were computed from different RIL revisions "
+                f"({sha_a} vs {sha_b}) and component(s) "
+                f"{', '.join('%' + n for n in unsigned)} carry no structural "
+                "signature: regenerate both reports from their RILs so "
+                "component identity (type, positions, drivers) can be "
+                "verified before any coverage is carried over")
+        idx_a, idx_b = _structure_index(comps_a), _structure_index(comps_b)
+        for sig, nb in idx_b.items():
+            na = idx_a.get(sig)
+            if na is not None and nb is not None:
+                id_map[na] = nb
+        retired_info = [
+            {"id": n, "type": (comps_a.get(n) or {}).get("type"),
+             "structure_sig": (comps_a.get(n) or {}).get("structure_sig")}
+            for n in comps_a if n not in id_map
+        ]
+        # structural carryover: only components whose signature matches
+        # exactly may accumulate evidence; everything else from the older
+        # revision is retired (listed in meta, contributes nothing)
+        comps_a = {id_map[n]: c for n, c in comps_a.items() if n in id_map}
+        expr_a, cmp_a, order_a = _remap_source_points(a, id_map)
+        glitch_a = _remap_glitch(a.get("glitch_suppression"), id_map)
+    else:
+        expr_a = a.get("expression_cover_points") or []
+        cmp_a = a.get("comparator_cover_points") or []
+        order_a = a.get("update_order_points") or []
+        glitch_a = a.get("glitch_suppression")
     comps = _merge_components(comps_a, comps_b, la, lb)
     # per-point alignment gates: a source whose build contradicts a point's
     # evidence positions cannot credit coverage there (see _point_alignment)
     expr = _merge_points_by_key(
-        _gated_points(a.get("expression_cover_points") or [],
+        _gated_points(expr_a,
                       lambda p: _point_alignment(comps_a, p, "inputs")),
         _gated_points(b.get("expression_cover_points") or [],
                       lambda p: _point_alignment(comps_b, p, "inputs")),
         lambda p: p.get("node"), _merge_expr_point)
     cmp_pts = _merge_points_by_key(
-        _gated_points(a.get("comparator_cover_points") or [],
+        _gated_points(cmp_a,
                       lambda p: _point_alignment(comps_a, p, None)),
         _gated_points(b.get("comparator_cover_points") or [],
                       lambda p: _point_alignment(comps_b, p, None)),
         lambda p: p.get("id"), _merge_cmp_point)
     order_pts = _merge_order_points(
-        _gated_points(a.get("update_order_points") or [],
+        _gated_points(order_a,
                       lambda p: _point_alignment(comps_a, p, "drivers")), la,
         _gated_points(b.get("update_order_points") or [],
                       lambda p: _point_alignment(comps_b, p, "drivers")), lb)
-    glitch = _merge_glitch(
-        a.get("glitch_suppression"), b.get("glitch_suppression"), la, lb)
+    glitch = _merge_glitch(glitch_a, b.get("glitch_suppression"), la, lb)
 
     stats = {}
     for rep in (a, b):
@@ -542,18 +691,25 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
             seen_labels.add(label)
             sources.append(_source_entry(label, origin, side))
 
+    # lineage stamp: within a revision the fingerprint carries forward; a
+    # cross-revision merge spans two designs, so its stamp records both and
+    # any future fold takes the structural (cross) path again. A merged
+    # report must always stay checkable, or the guard is bypassed one
+    # generation in (a single-sided stamp is inherited so the next merge is
+    # still checked).
+    merged_sha = f"cross:{sha_a}+{sha_b}" if cross else (sha_a or sha_b)
+
     return {
         "meta": {
             "tool": "mycelium-mvp",
-            "circuit": ma.get("circuit"),
+            "circuit": ma.get("circuit") or mb.get("circuit"),
             "backend": ma.get("backend") or mb.get("backend"),
             "nodes": len(comps),
             "merged": True,
-            # carry the lineage stamp forward: a merged report must stay
-            # checkable against future merges, or the guard is bypassed one
-            # generation in (sha_a == sha_b is guaranteed by the check above;
-            # a single-sided stamp is inherited so the next merge is checked)
-            **({"ril_sha": sha_a or sha_b} if (sha_a or sha_b) else {}),
+            **({"ril_sha": merged_sha} if merged_sha else {}),
+            **({"cross_design": {"from": sha_a, "to": sha_b,
+                                 "id_remap": id_map}} if cross else {}),
+            **({"retired_components": retired_info} if retired_info else {}),
             "sources": sources,
         },
         "decode_stats": stats,

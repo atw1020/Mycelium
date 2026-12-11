@@ -244,11 +244,24 @@ python -m mycelium merge reportA.json reportB.json --out merged.json
 
 Merge semantics:
 
-- Both reports must be for the **same circuit AND the same RIL revision**:
-  every report carries a `meta.ril_sha` fingerprint of its RIL (MCHPRS names
+- Every report carries a `meta.ril_sha` fingerprint of its RIL (MCHPRS names
   every dump `redpiler_dump`, so the circuit name alone cannot tell two
-  designs apart) and merges across revisions are rejected. Start a fresh
-  lineage from the current RIL after a redesign.
+  designs apart). Within one revision, components are matched by id.
+- **Across RIL revisions, coverage carries over structurally, never by id**
+  (node ids are per-dump: the same torch can be `%1` in one revision and
+  `%3` in the next). Every component is stamped with a `structure_sig`
+  hash of its type, positions, and drivers resolved to positions. A merge
+  across revisions only accumulates evidence between components whose
+  signatures match **exactly** -- identical coordinates are NOT enough:
+  a rewired component at the same position is a different component, and
+  the old design's evidence must not accumulate onto it. Matched old
+  components are re-keyed into the new design's id space (`meta.cross_design.id_remap`);
+  old components with no structural match are retired (listed in
+  `meta.retired_components`, zero contribution); cover points follow the
+  remap and are dropped when any driver they reference no longer exists.
+  The merged report's `ril_sha` becomes `cross:<sha_a>+<sha_b>`, so later
+  folds keep taking the verified structural path. Cross-revision merges of
+  reports without signatures (legacy/hand-written) are rejected.
 - **Merging is alignment-gated per component**: a source only updates a
   component when its packet stream verified that component at its RIL
   position (`status: observed`, no block-type divergence). When builds drift

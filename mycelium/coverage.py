@@ -11,6 +11,8 @@ Glitch suppression (two independent mechanisms, both optional):
     epoch boundaries (set_time packet ticks) count; useful for clocked
     circuits whose stimulus changes on clock edges.
 """
+import hashlib
+import json
 from collections import defaultdict
 from math import factorial
 
@@ -752,6 +754,38 @@ def build_expression_points(circuit, tl, style="vanilla", windows=None,
     return points
 
 
+def _component_structure(circuit, comp):
+    """Structural identity of a component, for cross-design merge carryover.
+
+    Node ids are per-dump: the same physical torch is %1 in one RIL revision
+    and %3 in the next. Coverage may only carry over between designs when two
+    components are the SAME logical element -- same type, same positions, and
+    exactly the same drivers, with each driver resolved to its position (ids
+    are meaningless across revisions). Scalars (e.g. a lamp's dumped initial
+    state) are deliberately NOT part of the identity: the same lamp dumped
+    lit vs unlit is still the same component for carryover purposes.
+
+    Returns (sig, drivers_resolved). sig is None when a driver cannot be
+    resolved against the RIL (malformed input), which makes the component
+    unverifiable and blocks cross-design carryover."""
+    entries = []
+    for d, ss in list(comp.inputs) + [(d, s) for d, s in comp.side_inputs]:
+        dcomp = circuit.components.get(d)
+        if dcomp is None:
+            return None, None
+        entries.append((dcomp.ctype, sorted(dcomp.locs), ss, d))
+    entries.sort(key=lambda e: (e[0], [list(l) for l in e[1]], e[2], e[3]))
+    canon = json.dumps({
+        "type": comp.ctype,
+        "locs": sorted([list(l) for l in comp.locs]),
+        "drivers": [[e[0], [list(l) for l in e[1]], e[2]] for e in entries],
+    }, sort_keys=True, separators=(",", ":"))
+    sig = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+    resolved = [{"id": e[3], "type": e[0],
+                 "locs": [list(l) for l in e[1]], "ss": e[2]} for e in entries]
+    return sig, resolved
+
+
 def build_report(circuit, timeline, total_ticks, tp_style="auto",
                  clock_ticks=None, settle_guard="auto"):
     # The timeline is shared across components, so per-component block
@@ -906,9 +940,15 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
             p in tl.first_seen and tl.baseline.get(p) is not None
             for p in comp.locs
         )
+        structure_sig, drivers_resolved = _component_structure(circuit, comp)
         comp_cov[cname] = {
             "type": comp.ctype,
             "locs": [list(l) for l in comp.locs],
+            # structural identity for cross-design merges: two components in
+            # different RIL revisions may accumulate coverage only when these
+            # signatures match exactly (same type, locs, resolved drivers)
+            "structure_sig": structure_sig,
+            "drivers_resolved": drivers_resolved,
             "status": status,
             **({"baseline_inferred": True} if inferred_bases else {}),
             "block_mismatches": (

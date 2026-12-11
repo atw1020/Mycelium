@@ -27,10 +27,10 @@ def make_report(circuit="and_gate", replay=None, components=None, expr=None,
     }
 
 
-def wire(vals, strengths=None, ticks=None, status="observed"):
+def wire(vals, strengths=None, ticks=None, status="observed", sig=None):
     holes = sorted({"True", "False"} - set(vals), key=str)
     missing = bool(holes) or status != "observed"
-    return {
+    comp = {
         "type": "wire", "locs": [[115, 8, 111]], "status": status,
         "missing_coverage": missing,
         "tp_command": "/tp @s 115.5 8.5 111.5" if missing else None,
@@ -39,6 +39,11 @@ def wire(vals, strengths=None, ticks=None, status="observed"):
         "observed_strengths": strengths or [],
         "holes": holes,
     }
+    if sig:
+        comp["structure_sig"] = sig
+        comp["drivers_resolved"] = [
+            {"id": "d", "type": "torch", "locs": [[114, 8, 111]], "ss": 0}]
+    return comp
 
 
 def expr_point(hit, miss, expected):
@@ -373,9 +378,10 @@ def test_merge_chain_lineage():
 
 
 def test_merge_ril_lineage():
-    """Merges refuse to cross RIL revisions: MCHPRS names every dump
-    'redpiler_dump', so the RIL fingerprint is the only reliable design
-    identity. Same fingerprint (or absent) -> merge proceeds."""
+    """Lineage stamps: same fingerprint (or absent) -> id-based merge.
+    Different fingerprints take the structural cross-design path, which
+    requires a structure_sig on every component: unsigned reports cannot be
+    verified and are refused (see test_merge_cross_design)."""
     ra = make_report(replay="A", components={"9": wire(["True"])},
                      ril_sha="a" * 16)
     rb_same = make_report(replay="B", components={"9": wire(["False"])},
@@ -407,6 +413,130 @@ def test_merge_ril_lineage():
     merge_reports(make_report(replay="A", components={"9": wire(["True"])}),
                   rb_redesign)
     print("ok test_merge_ril_lineage")
+
+
+def test_merge_cross_design():
+    """Cross-revision merges carry coverage STRUCTURALLY, not by id.
+
+    Node ids are per-dump (the same physical torch is %1 in one revision
+    and %3 in the next), so components are matched by structure_sig: type,
+    positions, and resolved drivers must all be identical for evidence to
+    carry over. Same coordinates with different drivers means a rewired
+    component -- the old evidence describes a different component and must
+    NOT accumulate."""
+    ra = make_report(replay="A", ril_sha="a" * 16, components={
+        "1": wire(["True"], sig="sig-torch"),    # == new-revision "5"
+        "2": wire(["True"], sig="sig-drv1"),     # == new-revision "6"
+        "8": wire(["True"], sig="sig-gone"),     # retired in the redesign
+    })
+    rb = make_report(replay="B", ril_sha="b" * 16, components={
+        "5": wire(["False"], sig="sig-torch"),
+        "6": wire(["False"], sig="sig-drv1"),
+        "7": wire(["False"], sig="sig-new"),     # added in the redesign
+    })
+    m = merge_reports(ra, rb)
+    # structural match carries the old evidence onto the NEW id space
+    assert m["components"]["5"]["observed_values"] == ["False", "True"]
+    assert m["components"]["6"]["observed_values"] == ["False", "True"]
+    assert "1" not in m["components"] and "2" not in m["components"]
+    # unmatched old components are retired (audited, zero contribution);
+    # b-only components pass through untouched
+    assert {r["id"] for r in m["meta"]["retired_components"]} == {"8"}
+    assert m["components"]["7"]["observed_values"] == ["False"]
+    assert m["meta"]["cross_design"]["id_remap"] == {"1": "5", "2": "6"}
+    assert m["meta"]["ril_sha"] == "cross:" + "a" * 16 + "+" + "b" * 16
+
+    # SAME coordinates, DIFFERENT drivers: no carryover
+    m2 = merge_reports(
+        make_report(replay="A", ril_sha="a" * 16,
+                    components={"9": wire(["True", "False"], sig="sig-old")}),
+        make_report(replay="C", ril_sha="c" * 16,
+                    components={"9": wire(["True"], sig="sig-rewired")}))
+    assert m2["components"]["9"]["observed_values"] == ["True"]  # C's own only
+    assert [r["id"] for r in m2["meta"]["retired_components"]] == ["9"]
+
+    # unsigned cross-revision reports cannot be verified -> refused
+    try:
+        merge_reports(make_report(replay="A", ril_sha="a" * 16,
+                                  components={"9": wire(["True"])}),
+                      make_report(replay="C", ril_sha="c" * 16,
+                                  components={"9": wire(["True"],
+                                                        sig="sig-rewired")}))
+        raise AssertionError("unsigned cross-revision merge must be rejected")
+    except ValueError as exc:
+        assert "no structural signature" in str(exc), exc
+
+    # chaining: folding a same-revision report into a cross-stamped merged
+    # report takes the structural path again and keeps working
+    m3 = merge_reports(m, make_report(
+        replay="B2", ril_sha="b" * 16,
+        components={"5": wire(["True"], sig="sig-torch")}))
+    assert m3["components"]["5"]["observed_values"] == ["False", "True"]
+    print("ok test_merge_cross_design")
+
+
+def test_merge_cross_design_points():
+    """Cover points follow the structural remap: a point survives only if
+    its node AND every driver it references exist in the new design (a
+    vector sampled through a block that is no longer a driver describes the
+    old wiring), and it is re-keyed into the new id space."""
+    def a_expr():
+        return [{"id": "expr:1", "node": "1", "inputs": ["2", "3"],
+                 "cases_expected": EXPECTED_CASES, "cases_hit": [[0, 1]],
+                 "cases_missing": [[0, 0], [1, 0]], "covered": False,
+                 "observed_vectors": [[0, 1]], "tp_command": None}]
+
+    def b_expr():
+        return [{"id": "expr:5", "node": "5", "inputs": ["6", "7"],
+                 "cases_expected": EXPECTED_CASES, "cases_hit": [[1, 0]],
+                 "cases_missing": [[0, 0], [0, 1]], "covered": False,
+                 "observed_vectors": [[1, 0]], "tp_command": None}]
+
+    ra = make_report(replay="A", ril_sha="a" * 16, components={
+        "1": wire(["True"], sig="sig-merge"),
+        "2": wire(["True"], sig="sig-d1"),
+        "3": wire(["True"], sig="sig-d2"),
+    }, expr=a_expr(), order=[{
+        "id": "order:1", "node": "1",
+        "drivers": {"2": [[777, 9, 257]], "3": [[777, 9, 259]]},
+        "possible_orders": 2, "covered": True,
+        "events": [{"tick": 3, "simultaneous_drivers": ["2", "3"],
+                    "target_changed_same_tick": True, "changed_orders": 2}],
+        "simultaneous_driver_ticks": [3], "tp_command": None}])
+    rb = make_report(replay="B", ril_sha="b" * 16, components={
+        "5": wire(["False"], sig="sig-merge"),
+        "6": wire(["False"], sig="sig-d1"),
+        "7": wire(["False"], sig="sig-d2"),
+    }, expr=b_expr())
+    m = merge_reports(ra, rb)
+    assert len(m["expression_cover_points"]) == 1
+    p = m["expression_cover_points"][0]
+    assert p["node"] == "5" and p["id"] == "expr:5"
+    assert p["inputs"] == ["6", "7"]
+    assert sorted(tuple(v) for v in p["cases_hit"]) == [(0, 1), (1, 0)]
+    assert p["covered"] is False  # (0,0) still missing
+    assert len(m["update_order_points"]) == 1
+    op = m["update_order_points"][0]
+    assert op["node"] == "5" and op["id"] == "order:5"
+    assert set(op["drivers"]) == {"6", "7"}
+    assert op["covered"] is True
+    assert all(set(e["simultaneous_drivers"]) <= {"6", "7"}
+               for e in op["events"])
+
+    # a point whose driver was retired in the redesign is dropped entirely
+    ra2 = make_report(replay="A", ril_sha="a" * 16, components={
+        "1": wire(["True"], sig="sig-merge"),
+        "2": wire(["True"], sig="sig-d1"),
+        "3": wire(["True"], sig="sig-d2-gone"),
+    }, expr=a_expr())
+    rb2 = make_report(replay="B", ril_sha="b" * 16, components={
+        "5": wire(["False"], sig="sig-merge"),
+        "6": wire(["False"], sig="sig-d1"),
+    })
+    m2 = merge_reports(ra2, rb2)
+    assert m2["expression_cover_points"] == []
+    assert {r["id"] for r in m2["meta"]["retired_components"]} == {"3"}
+    print("ok test_merge_cross_design_points")
 
 
 def test_merge_cli():
