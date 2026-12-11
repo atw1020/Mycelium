@@ -26,9 +26,12 @@ python -m mycelium report ... --clock-sync          # only set_time-aligned samp
 python -m mycelium report ... --missing
 
 # 4. live mode: listen on the client<->server TCP connection instead of a
-#    replay. Needs sudo; start BEFORE the client connects. Refreshes the
-#    report file every 10s and appends every newly hit coverpoint to the
-#    hit log. Offline-mode (unencrypted) servers only -- MCHPRS qualifies.
+#    replay. Needs sudo; start BEFORE the client connects. The hit log gets
+#    two line kinds: UPDATE (every redstone-component block change, the
+#    moment its packet arrives) and HIT (coverpoints that get proven).
+#    Coverage is evaluated per packet, not per flush -- the 10s interval
+#    only delays the report-file write. Offline-mode (unencrypted) servers
+#    only -- MCHPRS qualifies.
 sudo python -m mycelium live --ril circuit.ril \
     --server 127.0.0.1 --port 25565 --out live_report.json --hitlog hits.log
 #    --seconds N stops after N seconds; --iface overrides the capture

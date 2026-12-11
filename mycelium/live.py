@@ -14,14 +14,24 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from .coverage import WorldTimeline, build_report, ril_expected_types
+from .coverage import (COV_PROP, WorldTimeline, build_report,
+                       ril_expected_types, state_value)
 from .gaps import fmt_value
 from .protocol import decode_packet
 
 TICKS_PER_SECOND = 20  # Minecraft's tick rate: the synthetic live clock
 
+# "redstone components" for the update log = the blocks the coverage
+# pipeline tracks (COV_PROP): redstone wire/torch/lamp, lever, button,
+# pressure plate, repeater, comparator, observer, target, and the other
+# redstone-ish blocks. Untracked blocks (stone, air, ...) are ignored --
+# they carry no coverage signal and would only add noise.
+REDSTONE_COMPONENTS = frozenset(COV_PROP)
+
 HIT_RE = re.compile(
     r"^(\S+)\s+tick\s+(\d+)\s+HIT\s+(toggle|expr|order|cmp)\s+%?(\S+)\s+(.*)$")
+UPDATE_RE = re.compile(
+    r"^(\S+)\s+tick\s+(\d+)\s+UPDATE\s+(\S+)\s+(\S+)\s+(\S+)(?:\s+(.*))?$")
 
 
 def _iso(t):
@@ -52,7 +62,8 @@ def hit_signatures(report):
 
 
 def load_hitlog(path):
-    """Resume support: the set of (kind, node, item) already in the log."""
+    """Resume support: the set of (kind, node, item) already in the log.
+    UPDATE lines are observations, not coverpoints -- skipped."""
     seen = set()
     p = Path(path)
     if not p.exists():
@@ -62,6 +73,32 @@ def load_hitlog(path):
         if m:
             seen.add((m.group(3), m.group(4), m.group(5)))
     return seen
+
+
+def is_redstone(name):
+    """True for block names that are redstone components (for the update
+    log): exactly the blocks the coverage pipeline tracks."""
+    return name in REDSTONE_COMPONENTS
+
+
+def append_updates(path, updates, clock=time.time):
+    """Append one UPDATE line per decoded redstone-component block change
+    (and echo to stdout). Updates are observations, not coverpoints: they
+    are never deduplicated and never counted as hits."""
+    stamp = _iso(clock())
+    lines = []
+    for tick, pos, name, old, new in updates:
+        loc = f"{pos[0]},{pos[1]},{pos[2]}"
+        lines.append(f"{stamp}  tick {tick}  UPDATE  {name}  {loc}  "
+                     f"{fmt_value(old)}\u2192{fmt_value(new)}")
+    if lines:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a") as fh:
+            for line in lines:
+                fh.write(line + "\n")
+                print(line)
+    return lines
 
 
 def append_hits(path, hits, tick, clock=time.time):
@@ -103,7 +140,10 @@ class LiveCollector:
         self._warned = False
 
     def add(self, elapsed, frame):
-        """One clientbound block-change packet frame (id-prefixed)."""
+        """One clientbound block-change packet frame (id-prefixed).
+        Returns the list of (pos, old_value, new_value, block_name) changes
+        recorded (empty on decode failure or no-ops), so callers can log
+        them; the timeline itself is updated regardless."""
         tick = max(0, int(elapsed * TICKS_PER_SECOND))
         try:
             changes = decode_packet(frame, self.table, self.packet_ids,
@@ -117,10 +157,18 @@ class LiveCollector:
                       "decode -- is the connection encrypted (online-mode "
                       "server) or is --blockdata the wrong table for this "
                       f"server? last error: {exc}", file=sys.stderr)
-            return
+            return []
         self.tl.decode_ok += 1
         self.fail_streak = 0
+        before = len(self.tl.changes.get(tick, ()))
         self.tl.apply(tick, changes)
+        after = self.tl.changes.get(tick, [])
+        recorded = after[before:]
+        out = []
+        for pos, old_val, new_val in recorded:
+            name, _v = state_value(self.tl.world[pos][2], self.table)
+            out.append((pos, old_val, new_val, name))
+        return out
 
     def flush(self):
         """Rebuild the report, write it atomically, log new hits.
@@ -188,7 +236,12 @@ def run_live(circuit, table, source, out_path, hitlog_path,
                 status(f"[mycelium] {_data}")
                 continue
             if kind == "frame":
-                collector.add(ev[0], ev[2])
+                recorded = collector.add(ev[0], ev[2])
+                redstone = [r for r in recorded if is_redstone(r[3])]
+                if redstone:
+                    append_updates(collector.hitlog_path, [
+                        (max(0, int(ev[0] * TICKS_PER_SECOND)), pos, name, old, new)
+                        for pos, old, new, name in redstone], clock)
             now = clock()
             if now >= next_flush or (deadline is not None
                                      and now >= deadline):
