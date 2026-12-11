@@ -36,6 +36,23 @@ sudo python -m mycelium live --ril circuit.ril \
     --server 127.0.0.1 --port 25565 --out live_report.json --hitlog hits.log
 #    --seconds N stops after N seconds; --iface overrides the capture
 #    interface (default lo0 for localhost, en0 otherwise)
+#
+#    Live-capture OS support (the capture layer is the only OS-sensitive
+#    part of Mycelium; 'report'/'merge' are pure Python and run anywhere):
+#      macOS   lo0/en0, tcpdump ships with the system, needs sudo
+#      Linux   concrete interfaces (lo, eth0, wlan0) -- NOT 'any', whose
+#              cooked-capture linktype is rejected with a loud warning;
+#              needs the tcpdump package + root
+#      Windows not supported yet (no tcpdump; Npcap/dumpcap pending) --
+#              run server+capture under WSL2, or send Flashback replay
+#              zips and use 'report' mode
+#    IPv4 only: a server reachable exclusively over IPv6 is not captured.
+#
+#    On any unfamiliar machine, run the self-test and paste its output
+#    when live capture misbehaves -- it checks privileges, tcpdump, the
+#    interface, and the whole tcpdump -> pcap -> IPv4/TCP parse chain
+#    with a real probe connection to the server port:
+sudo python -m mycelium doctor --server 127.0.0.1 --port 25565
 
 # 5. merge coverage from a new replay into an existing report (updates it in place)
 python -m mycelium report --ril circuit.ril --replay /path/to/replay2 --into report.json

@@ -298,6 +298,13 @@ def cmd_live(args):
         raise SystemExit(f"[mycelium] {exc}")
 
 
+def cmd_doctor(args):
+    from .capture import doctor
+    ok = doctor(server=args.server, port=args.port, iface=args.iface,
+                timeout=args.timeout)
+    raise SystemExit(0 if ok else 1)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="mycelium")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -396,6 +403,22 @@ def main():
                    choices=["auto", "shift32", "shift12", "v1218",
                             "v1218_fixpos"])
     s.set_defaults(func=cmd_live)
+
+    d = sub.add_parser(
+        "doctor",
+        help="diagnose the live-capture stack on this machine (OS, "
+             "privileges, tcpdump, interface, parse chain); run it and "
+             "paste the output when 'live' captures nothing on a new "
+             "machine")
+    d.add_argument("--server", default="127.0.0.1",
+                   help="server address to probe (default: 127.0.0.1)")
+    d.add_argument("--port", type=int, default=25565)
+    d.add_argument("--iface", default=None,
+                    help="capture interface (default: lo0 for localhost, "
+                         "en0 otherwise)")
+    d.add_argument("--timeout", type=float, default=4.0,
+                    help="seconds to gather probe traffic (default: 4)")
+    d.set_defaults(func=cmd_doctor)
 
     m = sub.add_parser("merge", help="merge two Mycelium reports (union of coverage)")
     m.add_argument("reports", nargs=2, help="two report JSON files (same circuit)")

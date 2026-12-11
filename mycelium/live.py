@@ -257,8 +257,10 @@ def run_live(circuit, table, source, out_path, hitlog_path,
             if recs and not segs:
                 wire = (f" Capture stats: {recs} packet(s) DID arrive on "
                         f"this interface (linktype {stats.get('linktype')}), "
-                        "but none parsed as TCP/IPv4 -- this is a parser "
-                        "bug, please report it")
+                        "but none parsed as TCP/IPv4 -- IPv6 traffic is "
+                        "not supported (the server must be reachable over "
+                        "IPv4); otherwise this is a parser bug, please "
+                        "report it. 'mycelium doctor' pinpoints which")
             elif not recs:
                 wire = " Capture stats: 0 packets on this interface."
             else:

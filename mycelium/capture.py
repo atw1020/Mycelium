@@ -27,7 +27,9 @@ is offline-only), and the capture must start before the client connects
 (lo0/en0) and Linux; needs root for tcpdump.
 """
 import os
+import platform
 import select
+import shutil
 import socket
 import struct
 import subprocess
@@ -44,6 +46,38 @@ DLT_RAW = 12     # raw IPv4
 
 TCP_SYN = 0x02
 TCP_FIN = 0x01
+
+# pcap link-layer types tcp_segments understands, and the names used in
+# diagnostics. Anything else (Linux cooked SLL/SLL2 from '-i any', pflog,
+# ...) is reported loudly instead of silently dropping every packet --
+# the macOS lo0 byte-order bug was one instance of that failure class.
+SUPPORTED_LINKTYPES = frozenset((DLT_NULL, DLT_EN10MB, DLT_RAW))
+LINKTYPE_NAMES = {
+    DLT_NULL: "NULL/Loopback (BSD, macOS lo0)",
+    DLT_EN10MB: "EN10MB (Ethernet)",
+    DLT_RAW: "RAW (bare IPv4)",
+    113: "Linux cooked (SLL)",
+    276: "Linux cooked v2 (SLL2)",
+}
+
+
+def linktype_note(network):
+    """Human-readable name for a pcap link-layer type."""
+    if network is None:
+        return "unknown (no packets yet)"
+    return LINKTYPE_NAMES.get(network, f"unknown (linktype {network})")
+
+
+def unsupported_linktype(network):
+    """Warning text when tcpdump emits a linktype this parser cannot read,
+    or None when the type is handled. Keeps 'zero packets captured' from
+    ever being silent again on a new OS."""
+    if network in SUPPORTED_LINKTYPES:
+        return None
+    hint = (" -- on Linux, capture a concrete interface (e.g. 'lo', 'eth0', "
+            "'wlan0') instead of 'any'" if network in (113, 276) else "")
+    return (f"tcpdump reports linktype {linktype_note(network)}, which this "
+            f"parser does not handle -- no packets will ever decode{hint}")
 
 # clientbound play-state packets that carry block changes
 BLOCK_PACKET_IDS = frozenset((6, 8, 0x4d))
@@ -483,6 +517,7 @@ class TcpdumpSource:
         # much of it survived IPv4/TCP parsing -- distinguishes "nothing on
         # this interface" from "traffic arrives but the parser drops it"
         self.stats = {"pcap_records": 0, "segments": 0, "linktype": None}
+        self._linktype_warned = False
 
     def describe(self):
         return (f"tcp port {self.port} on {self.iface} "
@@ -537,6 +572,11 @@ class TcpdumpSource:
             except ValueError as exc:
                 err = self.proc.stderr.read().decode("utf-8", "replace")
                 raise RuntimeError(f"{exc} (tcpdump: {err.strip()})")
+            if framer.network is not None and not self._linktype_warned:
+                msg = unsupported_linktype(framer.network)
+                if msg:
+                    self._linktype_warned = True
+                    yield (0.0, "meta", f"WARNING: {msg}")
             for ts, frame in records:
                 if t0 is None:
                     t0 = ts
@@ -565,3 +605,110 @@ class TcpdumpSource:
             yield (elapsed, "meta", conn.metas.pop(0))
         while conn.frames:
             yield (elapsed, "frame", conn.frames.pop(0))
+
+
+def doctor(server="127.0.0.1", port=25565, iface=None, timeout=4.0,
+           status=print):
+    """One-command diagnosis of the live-capture stack on this machine.
+
+    Walks every layer that can silently fail -- OS/arch, privileges, the
+    tcpdump binary, the capture interface, and the full
+    tcpdump -> pcap -> IPv4/TCP parse chain (exercised with a real probe
+    connection to the target port) -- and prints a paste-able verdict.
+    Returns True when the capture chain is healthy. This is the tool to
+    hand someone debugging 'live sees nothing' on an unfamiliar OS."""
+    def say(line):
+        status(line)
+
+    say("[mycelium doctor] live-capture self-test")
+    say(f"  platform:    {platform.system()} {platform.release()} "
+        f"({platform.machine()}), Python {platform.python_version()}")
+    if platform.system() == "Windows":
+        say("  verdict:     FAIL -- live capture is not supported on Windows "
+            "yet (it drives tcpdump; Npcap/dumpcap support is not "
+            "implemented). Options: run the server+capture under WSL2, or "
+            "send Flashback replay zips and use 'mycelium report' (pure "
+            "Python, works on any OS).")
+        return False
+
+    if hasattr(os, "geteuid"):
+        if os.geteuid() == 0:
+            say("  privileges:  root OK")
+        else:
+            say("  privileges:  FAIL -- not root; packet capture needs root "
+                "(re-run with sudo)")
+
+    tcpdump = "/usr/sbin/tcpdump"
+    if not os.path.exists(tcpdump):
+        tcpdump = shutil.which("tcpdump")
+    if tcpdump is None:
+        say("  tcpdump:     FAIL -- not found (macOS: /usr/sbin/tcpdump; "
+            "Linux: install the tcpdump package)")
+        say("  verdict:     FAIL -- no tcpdump, live capture cannot start")
+        return False
+    try:
+        ver = subprocess.run([tcpdump, "--version"], capture_output=True,
+                             timeout=5)
+        say(f"  tcpdump:     {tcpdump} -- "
+            f"{ver.stdout.decode().splitlines()[0].strip()}")
+    except (OSError, subprocess.SubprocessError, IndexError) as exc:
+        say(f"  tcpdump:     FAIL -- cannot run: {exc}")
+        return False
+
+    source = TcpdumpSource(port=port, server=server, iface=iface)
+    say(f"  target:      {source.describe()}")
+    try:
+        probe = socket.create_connection((server, port), timeout=2)
+        probe.close()
+        say(f"  server:      {server}:{port} reachable (TCP connect OK)")
+    except OSError as exc:
+        say(f"  server:      {server}:{port} not reachable ({exc}) -- the "
+            "capture probe still exercises the chain (SYN/RST traffic)")
+
+    try:
+        source.start()
+    except RuntimeError as exc:
+        say(f"  capture:     FAIL -- {exc}")
+        say("  verdict:     FAIL -- capture could not start on this machine")
+        return False
+
+    say(f"  probe:       connecting to {server}:{port} for up to "
+        f"{timeout:g}s ...")
+    deadline = time.time() + timeout
+    next_probe = 0.0
+    try:
+        for ev in source.events():
+            if ev[0] != "timeout":
+                say(f"    capture says: {ev[2]}")
+            now = time.time()
+            if now >= next_probe:
+                next_probe = now + 0.5
+                try:
+                    socket.create_connection((server, port),
+                                             timeout=1).close()
+                except OSError:
+                    pass
+            if source.stats["segments"] >= 4 or now >= deadline:
+                break
+    finally:
+        source.close()
+
+    st = source.stats
+    say(f"  capture:     {st['pcap_records']} pcap record(s), linktype "
+        f"{linktype_note(st['linktype'])}, {st['segments']} TCP/IPv4 "
+        "segment(s) parsed")
+    if st["segments"] > 0:
+        say("  verdict:     PASS -- the capture chain works on this machine; "
+            "if 'live' still sees nothing, the client's traffic is not "
+            "reaching this interface/port (check --server/--port/--iface)")
+        return True
+    if st["pcap_records"] > 0:
+        say("  verdict:     FAIL -- packets arrive but none parse as "
+            "TCP/IPv4; IPv6 traffic is not supported (the server must be "
+            "reachable over IPv4), or this is a parser bug")
+    else:
+        say("  verdict:     FAIL -- the interface saw none of the probe "
+            f"traffic; check --iface/--server/--port (probe target: "
+            f"{server}:{port} from this machine)")
+    say("  (paste the block above when reporting a live-capture problem)")
+    return False
