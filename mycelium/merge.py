@@ -646,10 +646,15 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
     (different RIL fingerprints) ids are meaningless -- the same physical
     torch can be %1 in one dump and %3 in the next -- so components are
     matched STRUCTURALLY: coverage carries over only when two components
-    have identical type, positions, and resolved drivers (structure_sig).
+    have identical type, positions, and resolved drivers (structure_sig),
+    AND every one of the old component's drivers is itself unmodified --
+    a driver rewired internally keeps its type and positions, so its
+    downstream's signature is unchanged even though that driver changed.
     Position identity alone is not enough: the same torch at the same
     coordinates can be rewired, and evidence from the old wiring describes
-    a different component."""
+    a different component. Net effect: a modification costs exactly the
+    modified components and their FIRST downstream their old coverage;
+    everything further downstream carries over."""
     ma, mb = a.get("meta") or {}, b.get("meta") or {}
     # MCHPRS names every dump "redpiler_dump", so the circuit name cannot
     # tell two designs apart: the RIL fingerprint is the real lineage check.
@@ -674,7 +679,7 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
 
     comps_a = a.get("components") or {}
     comps_b = b.get("components") or {}
-    id_map, retired_info = {}, []
+    id_map, retired_info, invalidated_info = {}, [], []
     if cross:
         unsigned = sorted({n for n, c in list(comps_a.items()) + list(comps_b.items())
                            if not (c or {}).get("structure_sig")})
@@ -696,10 +701,32 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
              "structure_sig": (comps_a.get(n) or {}).get("structure_sig")}
             for n in comps_a if n not in id_map
         ]
-        # structural carryover: only components whose signature matches
-        # exactly may accumulate evidence; everything else from the older
-        # revision is retired (listed in meta, contributes nothing)
-        comps_a = {id_map[n]: c for n, c in comps_a.items() if n in id_map}
+        # carry rule: old evidence for a component is sound only when the
+        # component itself AND every one of its drivers are unmodified. A
+        # sig match proves identical type, positions and driver type/pos/ss
+        # -- but a driver rewired INTERNALLY keeps its type and positions,
+        # so its downstream's sig is unchanged even though that driver is
+        # retired here. One more hop of checking closes the gap: every
+        # driver must itself be matched. Driver ids that resolve to no
+        # component in this report (hand-written reports) are unverifiable
+        # and do not invalidate.
+        carry = {}
+        for n, c in comps_a.items():
+            if n not in id_map:
+                continue
+            stale = [dr.get("id")
+                     for dr in (c or {}).get("drivers_resolved") or []
+                     if isinstance(dr, dict) and dr.get("id") in comps_a
+                     and dr.get("id") not in id_map]
+            if stale:
+                invalidated_info.append(
+                    {"id": n, "mapped_to": id_map[n], "stale_drivers": stale})
+                continue
+            carry[id_map[n]] = c
+        # structural carryover: only components passing the carry rule may
+        # accumulate evidence; everything else from the older revision
+        # contributes nothing (retired and invalidated, both audited in meta)
+        comps_a = carry
         expr_a, cmp_a, order_a = _remap_source_points(a, id_map)
         glitch_a = _remap_glitch(a.get("glitch_suppression"), id_map)
     else:
@@ -843,7 +870,10 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
             "merged": True,
             **({"ril_sha": merged_sha} if merged_sha else {}),
             **({"cross_design": {"from": sha_a, "to": sha_b,
-                                 "id_remap": id_map}} if cross else {}),
+                                 "id_remap": id_map,
+                                 **({"driver_invalidated": invalidated_info}
+                                    if invalidated_info else {})}}
+               if cross else {}),
             **({"retired_components": retired_info} if retired_info else {}),
             **({"waivers": {"applied": wa_applied,
                             "unmatched": wa_unmatched,

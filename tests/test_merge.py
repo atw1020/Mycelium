@@ -580,6 +580,55 @@ def test_merge_cross_design_points():
     print("ok test_merge_cross_design_points")
 
 
+def test_merge_cross_design_driver_one_hop():
+    """Carryover is gated one hop deep: a modification costs the modified
+    component AND its first downstream their old coverage, never further.
+    A driver rewired internally keeps its type and positions, so its
+    downstream's structure_sig is unchanged -- the driver check is what
+    catches it (the signature alone cannot see internal rewiring)."""
+    def comp(vals, sig, drivers):
+        c = wire(vals, sig=sig)
+        c["drivers_resolved"] = drivers
+        return c
+
+    # chain J(5) -> K(6) -> L(7) in the old design; in the new design J is
+    # rewired internally (J'=1), so J's sig changes while K's and L's don't
+    ra = make_report(replay="A", ril_sha="a" * 16, components={
+        "5": comp(["True"], "sig-J-old",
+                  [{"id": "4", "type": "lever", "locs": [[113, 8, 111]],
+                    "ss": 0}]),
+        "6": comp(["True"], "sig-K",
+                  [{"id": "5", "type": "torch", "locs": [[114, 8, 111]],
+                    "ss": 15}]),
+        "7": comp(["True"], "sig-L",
+                  [{"id": "6", "type": "wire", "locs": [[115, 8, 111]],
+                    "ss": 15}]),
+    })
+    rb = make_report(replay="B", ril_sha="b" * 16, components={
+        "1": comp(["False"], "sig-J-new",
+                  [{"id": "0", "type": "lever", "locs": [[113, 8, 111]],
+                    "ss": 0}]),
+        "2": comp(["False"], "sig-K",
+                  [{"id": "1", "type": "torch", "locs": [[114, 8, 111]],
+                    "ss": 15}]),
+        "3": comp(["False"], "sig-L",
+                  [{"id": "2", "type": "wire", "locs": [[115, 8, 111]],
+                    "ss": 15}]),
+    })
+    m = merge_reports(ra, rb)
+    # J is the modified component itself: retired, contributes nothing
+    assert {r["id"] for r in m["meta"]["retired_components"]} == {"5"}
+    # K is J's first downstream: its driver was modified -> A's evidence
+    # does NOT carry over even though K's own signature still matches
+    assert m["components"]["2"]["observed_values"] == ["False"]
+    # L's driver K is unmodified -> the cascade stops at one hop
+    assert m["components"]["3"]["observed_values"] == ["False", "True"]
+    # the held-back carryover is audited in meta
+    inv = m["meta"]["cross_design"]["driver_invalidated"]
+    assert inv == [{"id": "6", "mapped_to": "2", "stale_drivers": ["5"]}], inv
+    print("ok test_merge_cross_design_driver_one_hop")
+
+
 def test_merge_cli():
     from mycelium.cli import main as cli_main
     with tempfile.TemporaryDirectory() as tmp:

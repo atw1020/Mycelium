@@ -1,2 +1,3 @@
 .unsloth_attachments
 unsloth-tmp
+mycelium/__pycache__/*.pyc
