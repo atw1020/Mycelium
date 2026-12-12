@@ -62,9 +62,9 @@ def hit_signatures(report):
 
 
 def load_hitlog(path):
-    """The set of (kind, node, item) HIT signatures in a log file, for
-    inspection/verification. Live sessions do NOT seed their dedup from it
-    -- every session re-announces the hits it observes (see LiveCollector).
+    """Resume support: the set of (kind, node, item) HIT signatures already
+    in the log. Seeds LiveCollector.logged so the file stays duplicate-free
+    across sessions; console announcements are per-session and unaffected.
     UPDATE lines are observations, not coverpoints -- skipped."""
     seen = set()
     p = Path(path)
@@ -117,12 +117,27 @@ def append_updates(path, updates, clock=time.time, echo=False):
     return lines
 
 
-def append_hits(path, hits, tick, clock=time.time):
-    """Append hit lines to the log (and echo them to stdout). Returns the
-    lines written."""
+def _hit_lines(hits, tick, clock):
     stamp = _iso(clock())
-    lines = [f"{stamp}  tick {tick}  HIT  {kind}  %{node}  {item}"
-             for kind, node, item in sorted(hits)]
+    return [f"{stamp}  tick {tick}  HIT  {kind}  %{node}  {item}"
+            for kind, node, item in sorted(hits)]
+
+
+def print_hits(hits, tick, clock=time.time):
+    """Echo HIT lines to stdout -- no file write. Console announcements are
+    per-session: every hit the session observes is shown at interception
+    time, even if an earlier session already logged the same signature."""
+    lines = _hit_lines(hits, tick, clock)
+    for line in lines:
+        print(line)
+    return lines
+
+
+def append_hits(path, hits, tick, clock=time.time):
+    """Append HIT lines to the log and echo them to stdout. Callers pass
+    only signatures the log does not already hold, so the file stays a
+    duplicate-free cumulative record across sessions. Returns the lines."""
+    lines = _hit_lines(hits, tick, clock)
     if lines:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -150,14 +165,17 @@ class LiveCollector:
         self.clock = clock
         self.tl = WorldTimeline(table, ril_expected_types(circuit))
         self.start = clock()
-        # Per-session dedup ONLY -- the hit log is a cumulative record, not
-        # a suppression list. Signatures are positional (%node) plus generic
-        # edges, so they collide across circuits; seeding `seen` from an old
-        # log once silenced every hit of a new session (the report kept
-        # counting coverage while the terminal stayed quiet). Each session
-        # announces every coverpoint it observes; within a session, `seen`
-        # still stops repeated report rebuilds from re-announcing a hit.
+        # Two dedup sets, two jobs:
+        #   seen   -- per-session. The console announces every coverpoint
+        #             this session observes (flip a lever -> HIT lines at
+        #             interception time), and repeated report rebuilds
+        #             never re-announce one.
+        #   logged -- cross-session. The hit log keeps its documented
+        #             behavior: a cumulative record with no duplicates
+        #             ("restarting resumes it") -- signatures already in
+        #             the file are never re-appended.
         self.seen = set()
+        self.logged = load_hitlog(self.hitlog_path)
         self.fail_streak = 0
         self.updates = 0
         self.since_flush = set()  # hits logged since the last flush (status line)
@@ -200,17 +218,29 @@ class LiveCollector:
         return out
 
     def _log_new_hits(self, tick):
-        """Rebuild the report and log + print newly-hit coverpoints
-        immediately. Called from add() on every packet that changed the
-        timeline, so HIT lines appear in the terminal at interception time
-        instead of with the periodic status message. Costs one report
-        rebuild per changing packet -- negligible for normal circuits."""
+        """Announce newly-hit coverpoints the moment the evidence arrives.
+
+        Console: every hit this session observes (per-session dedup), at
+        interception time -- coverage feedback is the point of a live
+        session. File: only signatures the log does not already hold, so
+        the hit log keeps its documented duplicate-free behavior across
+        sessions. Called from add() on every packet that changed the
+        timeline; costs one report rebuild per changing packet."""
         report = build_report(self.circuit, self.tl, max(1, tick))
         new = hit_signatures(report) - self.seen
-        if new:
-            self.seen |= new
-            append_hits(self.hitlog_path, new, tick, self.clock)
-            self.since_flush |= new
+        if not new:
+            return []
+        self.seen |= new
+        self.since_flush |= new
+        fresh = new - self.logged
+        if fresh:
+            # not in the log yet: append it (echoes to the console on the way)
+            append_hits(self.hitlog_path, fresh, tick, self.clock)
+            self.logged |= fresh
+        rest = new - fresh
+        if rest:
+            # logged by an earlier session: console-only announcement
+            print_hits(rest, tick, self.clock)
         return sorted(new)
 
     def flush(self):
