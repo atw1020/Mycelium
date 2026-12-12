@@ -1,5 +1,7 @@
 # Mycelium (MVP)
 
+<img src="mycelium_logo.png" alt="Mycelium logo" width="240">
+
 Coverage reports for redstone circuits: MCHPRS RIL circuit + Flashback replay
 server packet stream -> JSON coverage report.
 
