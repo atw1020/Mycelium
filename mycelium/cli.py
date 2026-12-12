@@ -150,6 +150,7 @@ def cmd_report(args):
                          "shift12 / shift32")
         raise SystemExit("\n".join(lines))
 
+    merged_existing = False
     if args.into:
         into_path = Path(args.into)
         existing = json.loads(into_path.read_text())
@@ -164,9 +165,29 @@ def cmd_report(args):
         out = Path(args.out) if args.out else into_path
     else:
         out = Path(args.out) if args.out else Path("report.json")
+        # merge-into-existing: a report already at the output path is the
+        # accumulated base -- merge into it instead of clobbering it
+        if out.exists():
+            try:
+                existing = json.loads(out.read_text())
+            except json.JSONDecodeError as exc:
+                raise SystemExit(
+                    f"[mycelium] {out} already exists but is not valid JSON "
+                    f"({exc}); move it aside or delete it, then rerun")
+            try:
+                report = merge_reports(
+                    existing, report,
+                    label_b=source_label(report, Path(args.replay[-1]).name),
+                    origin_a=str(out), origin_b=args.replay[-1],
+                )
+            except ValueError as exc:
+                raise SystemExit(
+                    f"[mycelium] merging into the existing {out} failed: "
+                    f"{exc}")
+            merged_existing = True
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2))
-    if args.into or len(args.replay) > 1:
+    if args.into or len(args.replay) > 1 or merged_existing:
         labels = ", ".join(s["label"] for s in report["meta"]["sources"])
         print(f"[mycelium] merged coverage from {len(report['meta']['sources'])} "
               f"sources ({labels})")
@@ -320,12 +341,16 @@ def main():
                    help="replay zip; repeat the flag to score several "
                         "replays and fold them into one report")
     r.add_argument("--out", default=None,
-                   help="output path (default: report.json, or the --into file when merging)")
+                   help="output path (default: report.json; if a report "
+                        "already exists there, coverage is merged into it "
+                        "instead of overwriting)")
     r.add_argument("--waivers", default=None,
                    help="JSON waiver file: documented exclusions from "
                         "coverage obligations (reason required)")
     r.add_argument("--into", default=None,
-                   help="existing report JSON to merge this replay's coverage into")
+                   help="existing report JSON to merge this replay's "
+                        "coverage into (the output path already merges into "
+                        "an existing report automatically)")
     r.add_argument(
         "--blockdata",
         default=str(Path(__file__).parent / "data" / "blocks_1_21_8.json"),

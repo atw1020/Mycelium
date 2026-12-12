@@ -17,6 +17,7 @@ from pathlib import Path
 from .coverage import (COV_PROP, WorldTimeline, build_report,
                        ril_expected_types, state_value)
 from .gaps import fmt_value
+from .merge import merge_reports, source_label
 from .protocol import decode_packet
 
 TICKS_PER_SECOND = 20  # Minecraft's tick rate: the synthetic live clock
@@ -180,6 +181,26 @@ class LiveCollector:
         self.updates = 0
         self.since_flush = set()  # hits logged since the last flush (status line)
         self._warned = False
+        # merge-into-existing: a report file already sitting at out_path is
+        # the accumulated base -- every flush writes base U session instead
+        # of clobbering it. Load and validate it now, so a wrong file (bad
+        # JSON, another circuit, an unverifiable cross-design report) fails
+        # at startup instead of on the first flush.
+        self.base = None
+        if self.out_path.exists():
+            try:
+                self.base = json.loads(self.out_path.read_text())
+            except json.JSONDecodeError as exc:
+                raise SystemExit(
+                    f"[mycelium] {self.out_path} already exists but is not "
+                    f"valid JSON ({exc}); move it aside or delete it, then "
+                    "rerun")
+            try:
+                merge_reports(self.base, build_report(circuit, self.tl, 1))
+            except ValueError as exc:
+                raise SystemExit(
+                    f"[mycelium] cannot merge into the existing report at "
+                    f"{self.out_path}: {exc}")
 
     def add(self, elapsed, frame):
         """One clientbound block-change packet frame (id-prefixed).
@@ -247,19 +268,32 @@ class LiveCollector:
         """Rebuild the report and write it atomically. HIT lines are already
         logged by add() as the evidence arrives; returns
         (report, hits since the previous flush) purely for the status-line
-        "+N new hit(s)" count."""
+        "+N new hit(s)" count. When a base report was loaded at startup (one
+        already existed at out_path), the write is base U session: coverage
+        accumulates across sessions instead of being clobbered."""
         now = self.clock()
         total_ticks = max(1, int((now - self.start) * TICKS_PER_SECOND))
         report = build_report(self.circuit, self.tl, total_ticks)
-        report["meta"]["live"] = {
+        live_meta = {
             "started": _iso(self.start),
             "last_update": _iso(now),
             "updates": self.updates + 1,
             "packets_ok": self.tl.decode_ok,
             "packets_failed": self.tl.decode_fail,
         }
+        report["meta"]["live"] = live_meta
         if self.lineage_sha:
             report["meta"]["ril_sha"] = self.lineage_sha
+        if self.base is not None:
+            # merge-into-existing: the base stays fixed in memory, so
+            # repeated flushes never compound; the written file is always
+            # exactly base U (session so far)
+            report = merge_reports(
+                self.base, report,
+                label_a=source_label(self.base, "prev"), label_b="live",
+                origin_a=str(self.out_path))
+            report["meta"]["live"] = live_meta
+            report["meta"]["total_ticks"] = total_ticks
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.out_path.with_name(self.out_path.name + ".tmp")
         tmp.write_text(json.dumps(report, indent=2))
@@ -296,9 +330,10 @@ def run_live(circuit, table, source, out_path, hitlog_path,
         packet_ids=packet_ids, section_layout=section_layout,
         lineage_sha=lineage_sha, clock=clock)
     describe = getattr(source, "describe", lambda: "packets")
-    status(f"[mycelium] listening on {describe()}: report -> {out_path}, "
-           f"hits -> {hitlog_path}, flush every {flush_interval:g}s "
-           "(Ctrl-C to stop)")
+    status(f"[mycelium] listening on {describe()}: report -> {out_path}"
+           + (" (merging into the existing report)" if collector.base else "")
+           + f", hits -> {hitlog_path}, flush every {flush_interval:g}s "
+             "(Ctrl-C to stop)")
     session_line(
         hitlog_path,
         f"session start: mycelium live on {describe()}, flush every "

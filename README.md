@@ -34,8 +34,9 @@ python -m mycelium missing report.json
 #    two line kinds: UPDATE (every redstone-component block change, the
 #    moment its packet arrives) and HIT (coverpoints that get proven).
 #    Coverage is evaluated per packet, not per flush -- the 10s interval
-#    only delays the report-file write. Offline-mode (unencrypted) servers
-#    only -- MCHPRS qualifies.
+#    only delays the report-file write. The report file merges into any
+#    report already at --out, so coverage accumulates across sessions.
+#    Offline-mode (unencrypted) servers only -- MCHPRS qualifies.
 sudo python -m mycelium live --ril circuit.ril \
     --server 127.0.0.1 --port 25565 --out live_report.json --hitlog hits.log
 #    --seconds N stops after N seconds; --iface overrides the capture
@@ -58,7 +59,10 @@ sudo python -m mycelium live --ril circuit.ril \
 #    with a real probe connection to the server port:
 sudo python -m mycelium doctor --server 127.0.0.1 --port 25565
 
-# 5. merge coverage from a new replay into an existing report (updates it in place)
+# 5. merging is automatic: a report already at the output path is merged
+#    into, not overwritten (same for live mode's --out). --into names the
+#    merge target explicitly:
+python -m mycelium report --ril circuit.ril --replay /path/to/replay2 --out report.json
 python -m mycelium report --ril circuit.ril --replay /path/to/replay2 --into report.json
 
 # 6. ... or merge two existing report JSONs
@@ -287,11 +291,16 @@ untouched (they flag simultaneity, not value evidence).
 ## Merging reports
 
 Coverage is monotonic -- observed states only accumulate -- so reports for the
-same circuit can be merged by unioning their evidence:
+same circuit can be merged by unioning their evidence. This is automatic: `report`
+and `live` merge into whatever report already exists at their output path instead
+of overwriting it, so coverage accumulates across sessions:
 
 ```bash
-# report a new replay straight into an existing report (updates it in place
-# unless --out is given):
+# rerunning into an existing report.json merges into it (no flag needed):
+python -m mycelium report --ril circuit.ril --replay replay2 --out report.json
+
+# --into names the merge target explicitly (e.g. to write the result
+# somewhere else with --out):
 python -m mycelium report --ril circuit.ril --replay replay2 --into report.json
 
 # or merge two report files:

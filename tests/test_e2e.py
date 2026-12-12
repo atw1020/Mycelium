@@ -237,6 +237,39 @@ def test_missing_table_cli():
         assert "%4" in out, out  # AND torch: expr/order gaps
 
 
+def test_report_merges_into_existing_out():
+    """An existing report at the output path is merged into, not clobbered:
+    the rerun's coverage unions with what was already there."""
+    import io
+    from contextlib import redirect_stdout
+    table = json.loads(TABLE_PATH.read_text())
+    with tempfile.TemporaryDirectory() as tmp:
+        replay = build_fake_replay(Path(tmp) / "replay", table)
+        out_json = Path(tmp) / "report.json"
+        cmd = ["mycelium", "report", "--ril", str(RIL_PATH),
+               "--replay", str(replay), "--out", str(out_json),
+               "--blockdata", str(TABLE_PATH)]
+        sys.argv = cmd[:]
+        with redirect_stdout(io.StringIO()):
+            cli_main()
+        first = json.loads(out_json.read_text())
+        assert not first["meta"].get("merged")
+        # rerun into the same path: merge, don't overwrite
+        sys.argv = cmd[:]
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli_main()
+        second = json.loads(out_json.read_text())
+        assert second["meta"].get("merged") is True
+        assert len(second["meta"]["sources"]) == 2
+        assert "merged coverage from" in buf.getvalue()
+        # same replay twice: the union is idempotent, coverage preserved
+        assert (second["summary"]["toggle_coverage"]
+                == first["summary"]["toggle_coverage"])
+        assert (second["summary"]["expression_points_covered"]
+                == first["summary"]["expression_points_covered"])
+
+
 def test_decode_failure_aborts_report():
     """Any packet decode failure aborts the run before the report is written;
     --allow-decode-failures overrides and records the failure in the report."""
