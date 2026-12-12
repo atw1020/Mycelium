@@ -240,12 +240,14 @@ def cmd_report(args):
               f"variant of the RIL type; see block_mismatches in the report")
 
 
-def cmd_missing(args):
-    """Standalone gap viewer: reads ANY report JSON -- from report, merge,
-    or live mode -- and prints everything that still owes coverage."""
+def cmd_summary(args):
+    """Standalone coverage viewer: reads ANY report JSON -- from report,
+    merge, or live mode -- and prints one row per component: what was hit
+    (STATUS + HIT columns) next to what is still owed. With --missing,
+    prints only the components that still owe coverage."""
     from .gaps import format_missing_table
     report = json.loads(Path(args.report).read_text())
-    print(format_missing_table(report))
+    print(format_missing_table(report, show_all=not args.missing))
 
 
 def cmd_merge(args):
@@ -459,15 +461,22 @@ def main():
     m.set_defaults(func=cmd_merge)
 
     ms = sub.add_parser(
-        "missing",
-        help="print a table of every component that still owes coverage: "
-             "node, type, location, a /tp command to teleport to it, and "
-             "the exact missing items (toggle edges, expression vectors, "
-             "order pairs, comparator conditions)")
+        "summary",
+        help="print a per-component coverage summary: node, type, "
+             "location, a /tp command to teleport to it, a STATUS column "
+             "(covered / covered (waived) / partial / missing / unobserved "
+             "/ no_loc), a HIT column (hit toggle edges, hit expression "
+             "vectors, order pairs, comparator outcomes, waived items), "
+             "and the exact missing items (toggle edges, expression "
+             "vectors, order pairs, comparator conditions)")
     ms.add_argument("report",
                     help="report JSON to inspect (from report, merge, or "
                          "live mode)")
-    ms.set_defaults(func=cmd_missing)
+    ms.add_argument(
+        "--missing", action="store_true",
+        help="print only the components that still owe coverage: the "
+             "gaps-only table, without the STATUS and HIT columns")
+    ms.set_defaults(func=cmd_summary)
 
     d = sub.add_parser("dump-replay", help="debug: list replay events")
     d.add_argument("replay")

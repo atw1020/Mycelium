@@ -23,11 +23,14 @@ python -m mycelium report ... --settle-guard 2      # uniform K=2 on every node
 python -m mycelium report ... --settle-guard off    # count every edge (glitches included)
 python -m mycelium report ... --clock-sync          # only set_time-aligned samples count
 
-# 3c. print a table of everything still missing from a report -- works on
+# 3c. print a per-component coverage summary from a report -- works on
 #     report, merged, and live-mode reports alike: node, location, a /tp
-#     command to teleport to it, and the exact missing items (edges,
-#     vectors, pairs)
-python -m mycelium missing report.json
+#     command to teleport to it, a STATUS column, a HIT column (hit toggle
+#     edges, hit expression vectors, order pairs, comparator outcomes,
+#     waived items), and the exact missing items (edges, vectors, pairs).
+#     --missing prints only the components that still owe coverage
+python -m mycelium summary report.json
+python -m mycelium summary report.json --missing
 
 # 4. live mode: listen on the client<->server TCP connection instead of a
 #    replay. Needs sudo; start BEFORE the client connects. The hit log gets

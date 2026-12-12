@@ -206,10 +206,11 @@ def test_default_blockdata_is_1218():
         assert data["decode_stats"]["packet_ok"] == 1, data["decode_stats"]
 
 
-def test_missing_table_cli():
-    """The standalone `missing` command reads any report JSON and prints the
-    gap table: tp commands, the wire's unproven 0->15 edge, and the
-    uncovered order point."""
+def test_summary_table_cli():
+    """The standalone `summary` command reads any report JSON: by default
+    the full per-component view (STATUS + HIT columns next to the gaps),
+    with --missing the gaps-only table: tp commands, the wire's unproven
+    0->15 edge, and the uncovered order point."""
     import io
     from contextlib import redirect_stdout
     table = json.loads(TABLE_PATH.read_text())
@@ -222,19 +223,33 @@ def test_missing_table_cli():
         with redirect_stdout(io.StringIO()):
             cli_main()
         assert out_json.exists()
-        # the standalone command works on any report: here, a fresh one
-        sys.argv = ["mycelium", "missing", str(out_json)]
+        # the standalone command works on any report: here, a fresh one.
+        # default view: every component, with STATUS and HIT columns
+        sys.argv = ["mycelium", "summary", str(out_json)]
         buf = io.StringIO()
         with redirect_stdout(buf):
             cli_main()
         out = buf.getvalue()
-        assert "missing coverage" in out, out
+        assert "coverage report" in out, out
+        assert out.splitlines()[1].split() == [
+            "NODE", "TYPE", "LOC", "TP", "STATUS", "HIT", "MISSING"], out
         # the fixture wire's proven-0->15 edge leaves 0->15 as a hole
         assert "toggle: 0\u219215" in out, out
         # node 4 is the only 2-driver merge; its order pair is uncovered
         assert "order missing" in out and "first %" in out, out
-        # fully covered nodes (e.g. the levers, both edges hit) stay out
         assert "%4" in out, out  # AND torch: expr/order gaps
+        # --missing: the gaps-only table, no STATUS/HIT columns
+        sys.argv = ["mycelium", "summary", str(out_json), "--missing"]
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            cli_main()
+        out2 = buf2.getvalue()
+        assert "missing coverage" in out2, out2
+        assert out2.splitlines()[1].split() == [
+            "NODE", "TYPE", "LOC", "TP", "MISSING"], out2
+        assert "toggle: 0\u219215" in out2, out2
+        # fully covered nodes (e.g. the levers, both edges hit) stay out
+        assert "%4" in out2, out2  # AND torch still owes expr/order
 
 
 def test_report_merges_into_existing_out():

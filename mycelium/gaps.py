@@ -1,9 +1,17 @@
 """Missing-coverage table: one row per component that still owes coverage,
 with the exact gaps and a /tp command to teleport to it.
 
+show_all is the default view of the CLI's `summary` command (its
+`--missing` flag selects the gaps-only table): EVERY component appears,
+with the same gap text plus a STATUS column and a HIT column (hit toggle
+edges, hit expression vectors, order pairs, comparator outcomes), so one
+table answers "what has been proven AND what is still owed".
+
 Waived items have already left `holes` / `cases_missing` when the report was
 built (see waivers.py), so this module only reads the obligation fields --
-waivers are never re-shown as missing. Fully waived points carry `waived`.
+waivers are never re-shown as missing. In the full view they surface as hit
+entries via the audit fields (`waived_edges`, `waived_cases`,
+`waived_conditions`, `waived`). Fully waived points carry `waived`.
 """
 
 # comparator condition outcomes, mirroring build_comparator_points
@@ -110,7 +118,120 @@ def collect_gaps(report):
     return [rows[n] for n in sorted(rows, key=_node_sort_key)]
 
 
+def _fmt_vecs(vecs):
+    return " ".join("(" + ",".join(fmt_value(v) for v in case) + ")"
+                    for case in vecs)
+
+
+def collect_full_rows(report):
+    """A row for EVERY component (and every cover-point node), each with
+    what was hit (`hits`), what is still owed (`gaps`), and a `status`
+    label: covered / covered (waived) / partial / missing / unobserved /
+    no_loc. Sorted by node id like collect_gaps."""
+    comps = report.get("components") or {}
+    rows = {}
+
+    def row(node):
+        r = rows.get(node)
+        if r is None:
+            c = comps.get(node) or {}
+            r = rows[node] = {
+                "node": node,
+                "type": c.get("type"),
+                "locs": c.get("locs") or [],
+                "tp": c.get("tp_command"),
+                "gaps": [],
+                "hits": [],
+                "status": None,
+            }
+        return r
+
+    # gaps: reuse collect_gaps' exact text -- one source of truth
+    for r in collect_gaps(report):
+        row(r["node"])["gaps"] = r["gaps"]
+
+    # every component and every point node gets a row, covered or not
+    for name in comps:
+        row(name)
+    point_keys = ("expression_cover_points", "update_order_points",
+                  "comparator_cover_points")
+    for key in point_keys:
+        for p in report.get(key) or []:
+            row(p["node"])
+
+    # toggle hits + waived edges, per component
+    for name, c in comps.items():
+        r = row(name)
+        hit_edges = c.get("edges_hit") or []
+        if hit_edges:
+            r["hits"].append(
+                "toggle: " + ", ".join(_fmt_edge(e) for e in hit_edges))
+        waived_edges = c.get("waived_edges") or []
+        if waived_edges:
+            r["hits"].append(
+                "toggle waived: " + ", ".join(_fmt_edge(e) for e in waived_edges))
+
+    # expression points: the canonical hit vectors, plus waivers
+    for p in report.get("expression_cover_points") or []:
+        r = row(p["node"])
+        wc = p.get("waived_cases") or []
+        if wc:
+            r["hits"].append("expr waived: " + _fmt_vecs(wc))
+        if p.get("waived"):
+            continue
+        hit = p.get("cases_hit") or []
+        if hit:
+            exp = p.get("cases_expected") or []
+            r["hits"].append(f"expr {len(hit)}/{len(exp)}: " + _fmt_vecs(hit))
+
+    # order points: the pair space is N(N-1) and can explode -- counts only
+    for p in report.get("update_order_points") or []:
+        r = row(p["node"])
+        wc = p.get("waived_cases") or []
+        if wc:
+            r["hits"].append(f"order waived ({len(wc)} pairs)")
+        if p.get("waived"):
+            continue
+        hit = p.get("cases_hit") or []
+        if hit:
+            exp = p.get("cases_expected") or []
+            r["hits"].append(f"order {len(hit)}/{len(exp)}")
+
+    # comparator points: the outcomes observed so far
+    for p in report.get("comparator_cover_points") or []:
+        r = row(p["node"])
+        cond = p.get("condition")
+        mode = p.get("mode")
+        wcond = p.get("waived_conditions") or []
+        if wcond:
+            r["hits"].append(f"cmp[{mode}] waived: " + ", ".join(wcond))
+        if p.get("waived"):
+            continue
+        obs = p.get("observed") or []
+        if obs:
+            r["hits"].append(f"cmp[{mode}] {cond}: " + ", ".join(obs))
+
+    # status labels
+    waived_nodes = {p["node"] for key in point_keys
+                    for p in (report.get(key) or []) if p.get("waived")}
+    for node, r in rows.items():
+        c = comps.get(node) or {}
+        st = c.get("status")
+        if st == "no_loc":
+            r["status"] = "no_loc"
+        elif r["gaps"]:
+            r["status"] = ("unobserved" if st == "unobserved"
+                           else "partial" if r["hits"] else "missing")
+        elif node in waived_nodes or c.get("waived_edges"):
+            r["status"] = "covered (waived)"
+        else:
+            r["status"] = "covered"
+
+    return [rows[n] for n in sorted(rows, key=_node_sort_key)]
+
+
 HEADERS = ("NODE", "TYPE", "LOC", "TP", "MISSING")
+ALL_HEADERS = ("NODE", "TYPE", "LOC", "TP", "STATUS", "HIT", "MISSING")
 
 
 def _cell(r, col):
@@ -125,21 +246,44 @@ def _cell(r, col):
     return "; ".join(r["gaps"])
 
 
-def format_missing_table(report):
-    """Terminal-ready table of every component that still owes coverage."""
-    rows = collect_gaps(report)
-    if not rows:
-        return "missing coverage: none -- every obligation is covered or waived"
-    widths = {h: max(len(h), max(len(_cell(r, h)) for r in rows))
-              for h in HEADERS}
+def _cell_full(r, col):
+    if col == "STATUS":
+        return r["status"] or "?"
+    if col == "HIT":
+        return "; ".join(r["hits"]) or "-"
+    return _cell(r, col)
+
+
+def format_missing_table(report, show_all=False):
+    """Terminal-ready table. Default: every component that still owes
+    coverage. show_all (--all): every component, with STATUS and HIT
+    columns -- what was proven next to what is still owed."""
+    if not show_all:
+        rows = collect_gaps(report)
+        if not rows:
+            return ("missing coverage: none -- every obligation is "
+                    "covered or waived")
+        headers, cell = HEADERS, _cell
+        title = f"missing coverage ({len(rows)} component(s)):"
+    else:
+        rows = collect_full_rows(report)
+        if not rows:
+            return "coverage report: no components in report"
+        covered = sum(1 for r in rows if r["status"].startswith("covered"))
+        headers, cell = ALL_HEADERS, _cell_full
+        title = (f"coverage report ({len(rows)} component(s): "
+                 f"{covered} covered, {len(rows) - covered} not fully "
+                 "covered):")
+    widths = {h: max(len(h), max(len(cell(r, h)) for r in rows))
+              for h in headers}
 
     def line(cells):
         return "  ".join(c.ljust(widths[h])
-                         for h, c in zip(HEADERS, cells)).rstrip()
+                         for h, c in zip(headers, cells)).rstrip()
 
-    out = [f"missing coverage ({len(rows)} component(s)):",
-           line(HEADERS),
-           line(["-" * widths[h] for h in HEADERS])]
+    out = [title,
+           line(headers),
+           line(["-" * widths[h] for h in headers])]
     for r in rows:
-        out.append(line([_cell(r, h) for h in HEADERS]))
+        out.append(line([cell(r, h) for h in headers]))
     return "\n".join(out)
