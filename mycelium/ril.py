@@ -1,15 +1,28 @@
 """RIL (Redstone Intermediate Language) parser for MCHPRS redpiler output.
 
-Parses `circuit @name { ... }` blocks including `# Loc: (x, y, z)` comments,
-which the stock MCHPRS lexer discards but we need for position matching.
-Grammar: see MCHPRS docs/RIL.md.
+Implements the grammar from MCHPRS docs/RIL.md: `circuit @name {}` and
+`backend_circuit(<backend>) @name {}` headers (block and single-line form),
+component lines with `[%name:<ss>, ...]` input lists (signal strengths
+validated 0-15), `schematic @name <path>` directives, `test_args` defaults,
+and `test(@<src>[, <args>]) <circuit>` blocks whose results are circuits.
+`# Loc: (x, y, z)` comments are not part of the spec, but the stock MCHPRS
+lexer discards them and we need them for position matching, so they are
+extracted into Component.locs.
 """
 import hashlib
 import re
 from dataclasses import dataclass, field
 
 _LOC_RE = re.compile(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)")
-_CIRCUIT_RE = re.compile(r"^(?:backend_circuit\(([^)]*)\)\s+)?circuit\s+@([\w]+)\s*\{$")
+# `circuit @name {` and `backend_circuit(<backend>) @name {`; the trailing
+# `(\}?)` also accepts the single-line empty form `... {}`
+_CIRCUIT_RE = re.compile(
+    r"^(?:backend_circuit\(([^)]*)\)|circuit)\s*@([\w]+)\s*\{\s*(\}?)\s*$")
+# `test(@<src>) <header>` / `test(@<src>, <redpiler_args>) <header>`
+_TEST_PREFIX_RE = re.compile(
+    r"^test\(\s*(@[^,)]+)(?:\s*,\s*(.*?))?\s*\)\s*(.*)$")
+_SCHEMATIC_RE = re.compile(r"^schematic\s+@([\w]+)\s+(.+?)\s*$")
+_TEST_ARGS_RE = re.compile(r"^test_args\s+(.+?)\s*$")
 _COMPONENT_RE = re.compile(r"^%([\w]+)\s*=\s*([\w]+)\s*(.*)$")
 
 
@@ -41,6 +54,26 @@ class Circuit:
     backend: str = None
     components: dict = field(default_factory=dict)
     order: list = field(default_factory=list)
+    # set when the circuit is a test(...) result rather than a main circuit
+    is_test: bool = False
+    test_src: str = None        # the @<src> value, '@' and '%' stripped
+    test_args: str = None       # per-test redpiler_args; None means use the
+                                # document's test_args default
+
+
+@dataclass
+class Schematic:
+    """`schematic @<name> <path>` -- path is relative to the RIL file."""
+    name: str
+    path: str
+
+
+@dataclass
+class RilDocument:
+    """Everything a RIL file declares (spec: MCHPRS docs/RIL.md)."""
+    circuits: list = field(default_factory=list)  # main + test, file order
+    schematics: list = field(default_factory=list)
+    test_args: str = None   # default redpiler_args for test(...) blocks
 
 
 def _strip_comment(line):
@@ -73,7 +106,7 @@ def _split_args(s):
     return parts
 
 
-def _parse_input_list(arg):
+def _parse_input_list(arg, where=""):
     inner = arg.strip()
     if inner.startswith("["):
         inner = inner[1:]
@@ -85,53 +118,114 @@ def _parse_input_list(arg):
         if not part:
             continue
         val, _, ss = part.partition(":")
-        out.append((val.strip().lstrip("%"), int(ss) if ss.strip() else 0))
+        if ss.strip():
+            try:
+                d = int(ss)
+            except ValueError:
+                raise ValueError(
+                    f"{where}: invalid signal strength {ss.strip()!r} "
+                    "(expected an integer 0-15)")
+            if not 0 <= d <= 15:
+                raise ValueError(
+                    f"{where}: signal strength {d} out of range 0-15")
+        else:
+            d = 0
+        out.append((val.strip().lstrip("%"), d))
     return out
 
 
-def parse_ril(text):
-    """Parse all circuits in a RIL file. Non-circuit globals are skipped."""
-    circuits = []
+def parse_ril_document(text):
+    """Parse a full RIL file per the MCHPRS spec: circuit headers (plain and
+    backend_circuit forms, block and single-line `{}`), schematic directives,
+    test_args defaults, and test(...) blocks whose results are circuits.
+
+    Test circuits carry is_test/test_src/test_args and appear in document
+    order alongside the main circuits; use parse_ril for the main-circuit
+    view. Malformed structure (nested circuits, test blocks inside circuits,
+    unterminated blocks, out-of-range signal strengths) raises ValueError
+    with the offending line."""
+    doc = RilDocument()
     cur = None
-    for raw in text.splitlines():
+    for lineno, raw in enumerate(text.splitlines(), 1):
         code, comment = _strip_comment(raw)
         s = code.strip()
         if not s:
             continue
-        m = _CIRCUIT_RE.match(s)
-        if m and cur is None:
-            cur = Circuit(name=m.group(2), backend=m.group(1))
-            continue
-        if cur is not None:
-            if s == "}":
-                circuits.append(cur)
-                cur = None
+        if cur is None:
+            m = _SCHEMATIC_RE.match(s)
+            if m:
+                path = m.group(2).strip().strip('"').strip("'")
+                doc.schematics.append(Schematic(name=m.group(1), path=path))
                 continue
-            cm = _COMPONENT_RE.match(s)
-            if cm:
-                comp = Component(name=cm.group(1), ctype=cm.group(2))
-                args = _split_args(cm.group(3))
-                if args and args[0] == comp.ctype:
-                    args = args[1:]
-                seen_side = False
-                for a in args:
-                    if a.startswith("["):
-                        parsed = _parse_input_list(a)
-                        if seen_side:
-                            comp.side_inputs.extend(parsed)
-                        else:
-                            comp.inputs.extend(parsed)
-                        seen_side = True
-                    else:
-                        comp.scalars.append(a)
-                if comment:
-                    comp.locs = [
-                        (int(a), int(b), int(c))
-                        for a, b, c in _LOC_RE.findall(comment)
-                    ]
-                cur.components[comp.name] = comp
-                cur.order.append(comp.name)
-    return circuits
+            m = _TEST_ARGS_RE.match(s)
+            if m:
+                doc.test_args = m.group(1)
+                continue
+        header, test_src, test_args = s, None, None
+        tm = _TEST_PREFIX_RE.match(s)
+        if tm:
+            if cur is not None:
+                raise ValueError(
+                    f"line {lineno}: test(...) blocks are top-level, not "
+                    "inside a circuit")
+            test_src = tm.group(1).lstrip("@").lstrip("%")
+            test_args = tm.group(2)
+            header = tm.group(3)
+        cm = _CIRCUIT_RE.match(header)
+        if cm:
+            if cur is not None:
+                raise ValueError(
+                    f"line {lineno}: circuit blocks cannot nest")
+            cur = Circuit(name=cm.group(2), backend=cm.group(1),
+                          is_test=test_src is not None,
+                          test_src=test_src, test_args=test_args)
+            if cm.group(3):
+                # single-line `circuit @name {}`: complete immediately
+                doc.circuits.append(cur)
+                cur = None
+            continue
+        if cur is None:
+            continue  # unknown top-level line: skip (spec evolution)
+        if s == "}":
+            doc.circuits.append(cur)
+            cur = None
+            continue
+        comp_m = _COMPONENT_RE.match(s)
+        if not comp_m:
+            continue  # unknown in-circuit line: skip, it cannot corrupt state
+        comp = Component(name=comp_m.group(1), ctype=comp_m.group(2))
+        args = _split_args(comp_m.group(3))
+        if args and args[0] == comp.ctype:
+            args = args[1:]
+        seen_side = False
+        for a in args:
+            if a.startswith("["):
+                where = f"line {lineno}, %{comp.name}"
+                parsed = _parse_input_list(a, where)
+                if seen_side:
+                    comp.side_inputs.extend(parsed)
+                else:
+                    comp.inputs.extend(parsed)
+                seen_side = True
+            else:
+                comp.scalars.append(a)
+        if comment:
+            comp.locs = [
+                (int(a), int(b), int(c))
+                for a, b, c in _LOC_RE.findall(comment)
+            ]
+        cur.components[comp.name] = comp
+        cur.order.append(comp.name)
+    if cur is not None:
+        raise ValueError(
+            f"unterminated circuit block @{cur.name}: missing closing '}}'")
+    return doc
+
+
+def parse_ril(text):
+    """Parse the main (non-test) circuits of a RIL file. Use
+    parse_ril_document for schematics, test_args, and test(...) results."""
+    return [c for c in parse_ril_document(text).circuits if not c.is_test]
 
 
 def pick_circuit(circuits, spec="last"):
