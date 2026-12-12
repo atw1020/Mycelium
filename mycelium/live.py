@@ -62,7 +62,9 @@ def hit_signatures(report):
 
 
 def load_hitlog(path):
-    """Resume support: the set of (kind, node, item) already in the log.
+    """The set of (kind, node, item) HIT signatures in a log file, for
+    inspection/verification. Live sessions do NOT seed their dedup from it
+    -- every session re-announces the hits it observes (see LiveCollector).
     UPDATE lines are observations, not coverpoints -- skipped."""
     seen = set()
     p = Path(path)
@@ -148,9 +150,17 @@ class LiveCollector:
         self.clock = clock
         self.tl = WorldTimeline(table, ril_expected_types(circuit))
         self.start = clock()
-        self.seen = load_hitlog(self.hitlog_path)
+        # Per-session dedup ONLY -- the hit log is a cumulative record, not
+        # a suppression list. Signatures are positional (%node) plus generic
+        # edges, so they collide across circuits; seeding `seen` from an old
+        # log once silenced every hit of a new session (the report kept
+        # counting coverage while the terminal stayed quiet). Each session
+        # announces every coverpoint it observes; within a session, `seen`
+        # still stops repeated report rebuilds from re-announcing a hit.
+        self.seen = set()
         self.fail_streak = 0
         self.updates = 0
+        self.since_flush = set()  # hits logged since the last flush (status line)
         self._warned = False
 
     def add(self, elapsed, frame):
@@ -178,15 +188,36 @@ class LiveCollector:
         self.tl.apply(tick, changes)
         after = self.tl.changes.get(tick, [])
         recorded = after[before:]
+        if recorded:
+            # HIT lines go out the moment the evidence arrives, not at the
+            # next flush: a packet that changed the timeline can complete
+            # coverpoints, so check (and print) them right now
+            self._log_new_hits(tick)
         out = []
         for pos, old_val, new_val in recorded:
             name, _v = state_value(self.tl.world[pos][2], self.table)
             out.append((pos, old_val, new_val, name))
         return out
 
+    def _log_new_hits(self, tick):
+        """Rebuild the report and log + print newly-hit coverpoints
+        immediately. Called from add() on every packet that changed the
+        timeline, so HIT lines appear in the terminal at interception time
+        instead of with the periodic status message. Costs one report
+        rebuild per changing packet -- negligible for normal circuits."""
+        report = build_report(self.circuit, self.tl, max(1, tick))
+        new = hit_signatures(report) - self.seen
+        if new:
+            self.seen |= new
+            append_hits(self.hitlog_path, new, tick, self.clock)
+            self.since_flush |= new
+        return sorted(new)
+
     def flush(self):
-        """Rebuild the report, write it atomically, log new hits.
-        Returns (report, new_hit_signatures)."""
+        """Rebuild the report and write it atomically. HIT lines are already
+        logged by add() as the evidence arrives; returns
+        (report, hits since the previous flush) purely for the status-line
+        "+N new hit(s)" count."""
         now = self.clock()
         total_ticks = max(1, int((now - self.start) * TICKS_PER_SECOND))
         report = build_report(self.circuit, self.tl, total_ticks)
@@ -204,11 +235,9 @@ class LiveCollector:
         tmp.write_text(json.dumps(report, indent=2))
         tmp.replace(self.out_path)
         self.updates += 1
-        new = hit_signatures(report) - self.seen
-        if new:
-            self.seen |= new
-            append_hits(self.hitlog_path, new, total_ticks, self.clock)
-        return report, sorted(new)
+        new = sorted(self.since_flush)
+        self.since_flush = set()
+        return report, new
 
 
 def _flush_line(report, collector, hits):

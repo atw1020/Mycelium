@@ -387,7 +387,8 @@ def main():
     s.add_argument("--hitlog", default="hits.log",
                    help="append-only log: every redstone component update, "
                         "every newly hit coverpoint, and session markers "
-                        "(created at startup; restarting resumes it)")
+                        "(created at startup; restarting appends to it -- "
+                        "each session re-announces the hits it observes)")
     s.add_argument("--debug-updates", action="store_true",
                    help="debug: also echo every redstone component UPDATE "
                         "line to stdout. They are ALWAYS recorded in "
