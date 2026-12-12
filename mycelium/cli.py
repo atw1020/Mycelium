@@ -217,10 +217,14 @@ def cmd_report(args):
         print(f"  note: {s['block_type_mismatches']} component(s) have stream "
               f"events at positions whose block type is not an acceptable "
               f"variant of the RIL type; see block_mismatches in the report")
-    if args.missing:
-        from .gaps import format_missing_table
-        print()
-        print(format_missing_table(report))
+
+
+def cmd_missing(args):
+    """Standalone gap viewer: reads ANY report JSON -- from report, merge,
+    or live mode -- and prints everything that still owes coverage."""
+    from .gaps import format_missing_table
+    report = json.loads(Path(args.report).read_text())
+    print(format_missing_table(report))
 
 
 def cmd_merge(args):
@@ -328,12 +332,6 @@ def main():
         help="block state / packet id table for the replay's MC version "
              "(default: 1.21.8; use blocks_1_20_4.json for 1.20.4 replays)",
     )
-    r.add_argument("--missing", action="store_true",
-                   help="print a table of every component that still owes "
-                        "coverage: node, type, location, a /tp command to "
-                        "teleport to it, and the exact missing items "
-                        "(toggle edges, expression vectors, order pairs, "
-                        "comparator conditions)")
     r.add_argument("--allow-decode-failures", action="store_true",
                    help="write the report even if some packets failed to "
                         "decode; by default any decode failure aborts the "
@@ -434,6 +432,17 @@ def main():
     m.add_argument("--label-a", default=None, help="source label for report A")
     m.add_argument("--label-b", default=None, help="source label for report B")
     m.set_defaults(func=cmd_merge)
+
+    ms = sub.add_parser(
+        "missing",
+        help="print a table of every component that still owes coverage: "
+             "node, type, location, a /tp command to teleport to it, and "
+             "the exact missing items (toggle edges, expression vectors, "
+             "order pairs, comparator conditions)")
+    ms.add_argument("report",
+                    help="report JSON to inspect (from report, merge, or "
+                         "live mode)")
+    ms.set_defaults(func=cmd_missing)
 
     d = sub.add_parser("dump-replay", help="debug: list replay events")
     d.add_argument("replay")

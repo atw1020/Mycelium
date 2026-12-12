@@ -207,8 +207,9 @@ def test_default_blockdata_is_1218():
 
 
 def test_missing_table_cli():
-    """--missing prints the gap table after the summary, with tp commands
-    and the wire's unproven 0->15 edge and the uncovered order point."""
+    """The standalone `missing` command reads any report JSON and prints the
+    gap table: tp commands, the wire's unproven 0->15 edge, and the
+    uncovered order point."""
     import io
     from contextlib import redirect_stdout
     table = json.loads(TABLE_PATH.read_text())
@@ -217,7 +218,12 @@ def test_missing_table_cli():
         out_json = Path(tmp) / "report.json"
         sys.argv = ["mycelium", "report", "--ril", str(RIL_PATH),
                     "--replay", str(replay), "--out", str(out_json),
-                    "--blockdata", str(TABLE_PATH), "--missing"]
+                    "--blockdata", str(TABLE_PATH)]
+        with redirect_stdout(io.StringIO()):
+            cli_main()
+        assert out_json.exists()
+        # the standalone command works on any report: here, a fresh one
+        sys.argv = ["mycelium", "missing", str(out_json)]
         buf = io.StringIO()
         with redirect_stdout(buf):
             cli_main()
@@ -229,7 +235,6 @@ def test_missing_table_cli():
         assert "order missing" in out and "first %" in out, out
         # fully covered nodes (e.g. the levers, both edges hit) stay out
         assert "%4" in out, out  # AND torch: expr/order gaps
-        assert out_json.exists()
 
 
 def test_decode_failure_aborts_report():
