@@ -206,8 +206,10 @@ def cmd_report(args):
           f"vectors{_waived(s.get('expression_waived_cases', 0))}")
     print(f"  order:           {s['update_order_points']} merge nodes "
           f"fully covered{_waived(s.get('order_waived_points', 0))}, "
-          f"{s.get('order_cases_hit', '?')} (first,last) "
-          f"driver-pair cases{_waived(s.get('order_waived_cases', 0))}")
+          f"{s.get('order_classes_exercised', '?')} order classes "
+          f"exercised{_waived(s.get('order_waived_classes', 0))}"
+          + (f", {s['order_points_undetermined']} loop-sensitive pending"
+             if s.get("order_points_undetermined") else ""))
     wa = (report.get("meta") or {}).get("waivers") or {}
     for warn in wa.get("warnings") or []:
         print(f"  waiver warning:  {warn}")
@@ -281,8 +283,10 @@ def cmd_merge(args):
     print(f"  comparator:      {s['comparator_points_covered']}"
           f"{_waived(s.get('comparator_waived_points', 0))}")
     print(f"  order:           {s['update_order_points']} nodes, "
-          f"{s.get('order_cases_hit', '?')} (first,last) "
-          f"driver-pair cases{_waived(s.get('order_waived_cases', 0))}")
+          f"{s.get('order_classes_exercised', '?')} order classes "
+          f"exercised{_waived(s.get('order_waived_classes', 0))}"
+          + (f", {s['order_points_undetermined']} loop-sensitive pending"
+             if s.get("order_points_undetermined") else ""))
 
 
 def cmd_dump_replay(args):

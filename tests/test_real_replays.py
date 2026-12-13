@@ -95,9 +95,12 @@ def test_real_replay_all_nodes_observed():
     assert rep["summary"]["update_order_points"] == "0/1", rep["summary"]
     op = {p["node"]: p for p in rep["update_order_points"]}["1"]
     assert op["covered"] is False and op["events"] == [], op
-    # 2 drivers -> 2 (first, last) pair cases (== full orderings at N=2)
-    assert op["cases_expected"] == [["2", "3"], ["3", "2"]], op
-    assert op["cases_hit"] == [], op
+    # 2 drivers -> one collapsed class over both orderings, unexercised
+    assert op["verdict"] == "collapsed", op
+    cls = op["classes"][0]
+    assert cls["ordering_count"] == 2, op
+    assert sorted(cls["orderings"]) == [["2", "3"], ["3", "2"]], op
+    assert cls["exercised_ticks"] == [], op
     print("ok test_real_replay_all_nodes_observed")
 
 

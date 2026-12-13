@@ -41,8 +41,8 @@ def _iso(t):
 
 def hit_signatures(report):
     """Every hit coverpoint in a report as (kind, node, item) tuples:
-    toggle edges, expression case vectors, order (first,last) pairs, and
-    comparator condition outcomes."""
+    toggle edges, expression case vectors, order classes, and comparator
+    condition outcomes."""
     sigs = set()
     for name, c in (report.get("components") or {}).items():
         for e in c.get("edges_hit") or []:
@@ -53,9 +53,9 @@ def hit_signatures(report):
             sigs.add(("expr", str(p["node"]),
                       "(" + ",".join(fmt_value(v) for v in vec) + ")"))
     for p in report.get("update_order_points") or []:
-        for pair in p.get("cases_hit") or []:
-            sigs.add(("order", str(p["node"]),
-                      f"first %{pair[0]}, last %{pair[1]}"))
+        for cls in p.get("classes") or []:
+            if cls.get("covered") and not cls.get("waived"):
+                sigs.add(("order", str(p["node"]), cls["id"]))
     for p in report.get("comparator_cover_points") or []:
         for obs in p.get("observed") or []:
             sigs.add(("cmp", str(p["node"]), f"{p['condition']}={obs}"))

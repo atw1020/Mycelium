@@ -60,13 +60,17 @@ def cmp_point(observed, covered):
 
 
 def order_point(tick, covered=True):
+    ticks = [tick] if covered else []
     return {"id": "order:4", "node": "4", "drivers": ["5", "7"],
-            "possible_orders": 2,
-            "simultaneous_driver_ticks": [tick] if covered else [],
+            "verdict": "collapsed",
+            "classes": [{"id": "C0", "ordering_count": 2,
+                         "orderings": [["5", "7"], ["7", "5"]],
+                         "exercised_ticks": ticks, "covered": bool(ticks)}],
+            "simultaneous_driver_ticks": ticks,
             "events": ([{"tick": tick, "simultaneous_drivers": ["5", "7"],
-                         "target_changed_same_tick": True, "changed_orders": 2}]
+                         "target_changed_same_tick": True}]
                        if covered else []),
-            "covered": covered, "order": "intra-tick-unknown" if covered else None,
+            "covered": covered,
             "tp_command": None if covered else "/tp @s 116.5 8.5 111.5",
             "note": "x"}
 
@@ -219,7 +223,10 @@ def test_merge_alignment_gating():
     # -- order events are gated too: a covered point in a drifted source
     # cannot mark the merged point covered
     po_b = {"id": "order:9", "node": "9", "drivers": ["5", "6"],
-            "possible_orders": 2, "covered": True, "order": "intra-tick-unknown",
+            "verdict": "collapsed", "covered": True,
+            "classes": [{"id": "C0", "ordering_count": 2,
+                         "orderings": [["5", "6"], ["6", "5"]],
+                         "exercised_ticks": [4], "covered": True}],
             "simultaneous_driver_ticks": [4],
             "events": [{"tick": 4, "simultaneous_drivers": ["5", "6"],
                         "target_changed_same_tick": True}],
@@ -302,7 +309,10 @@ def test_merge_expr_quiescent_node():
           "cases_missing": [], "covered": True,
           "observed_vectors": EXPECTED_CASES, "tp_command": None}
     po = {"id": "order:2", "node": "2", "drivers": ["4", "7"],
-          "possible_orders": 2, "covered": True, "order": "intra-tick-unknown",
+          "verdict": "collapsed", "covered": True,
+          "classes": [{"id": "C0", "ordering_count": 2,
+                       "orderings": [["4", "7"], ["7", "4"]],
+                       "exercised_ticks": [4], "covered": True}],
           "simultaneous_driver_ticks": [4],
           "events": [{"tick": 4, "simultaneous_drivers": ["4", "7"],
                       "target_changed_same_tick": True}],
@@ -416,43 +426,46 @@ def test_merge_ril_lineage():
 
 
 def test_merge_order_pair_cases():
-    """Order merges union (first, last) pairs across sources: a node is
-    covered only when EVERY driver pair has been exercised in both
-    positions. Two partial events leave the cross pairs visibly missing;
-    a later full event completes the space."""
+    """Collapsed order points merge at class granularity: exercised ticks
+    union across sources, and one same-tick event with >=2 changed drivers
+    exercises the point's single class. An unexercised merge keeps its
+    waypoint until some source exercises it."""
     drivers = ["5", "7", "8"]
-    all_pairs = [[i, j] for i in drivers for j in drivers if i != j]
 
     def point(changed, tick):
-        hit = [[i, j] for i in changed for j in changed if i != j]
-        missing = [p for p in all_pairs if p not in hit]
+        exercised = len(changed) >= 2
+        ticks = [tick] if exercised else []
         return {"id": "order:4", "node": "4", "drivers": drivers,
-                "cases_expected": all_pairs, "cases_hit": hit,
-                "cases_missing": missing, "covered": not missing,
-                "events": [{"tick": tick,
-                            "simultaneous_drivers": changed,
-                            "target_changed_same_tick": True}],
-                "simultaneous_driver_ticks": [tick],
-                "tp_command": None if not missing else "/tp @s 1.5 2.5 3.5"}
+                "verdict": "collapsed",
+                "classes": [{"id": "C0", "ordering_count": 6,
+                             "orderings": "all",
+                             "exercised_ticks": ticks,
+                             "covered": exercised}],
+                "covered": exercised,
+                "events": ([{"tick": tick,
+                             "simultaneous_drivers": changed,
+                             "target_changed_same_tick": True}]
+                           if exercised else []),
+                "simultaneous_driver_ticks": ticks,
+                "tp_command": None if exercised else "/tp @s 1.5 2.5 3.5"}
 
     ra = make_report(replay="A", order=[point(["5", "7"], 3)])
     rb = make_report(replay="B", order=[point(["7", "8"], 5)])
     m = merge_reports(ra, rb)
     op = m["update_order_points"][0]
-    assert op["covered"] is False, op
-    assert op["cases_missing"] == [["5", "8"], ["8", "5"]], op
-    assert len(op["cases_hit"]) == 4, op
+    assert op["covered"] is True, op
+    assert op["classes"][0]["exercised_ticks"] == [3, 5], op
     assert {e["source"] for e in op["events"]} == {"A", "B"}, op
-    assert m["summary"]["order_cases_hit"] == "4/6", m["summary"]
-    assert op["tp_command"] is not None  # incomplete: keep the waypoint
+    assert m["summary"]["order_classes_exercised"] == "1/1", m["summary"]
+    assert op["tp_command"] is None
 
-    # a source whose event exercises all pairs completes the space
-    rc = make_report(replay="C", order=[point(drivers, 9)])
-    m2 = merge_reports(m, rc)
+    # no same-tick event in either source: the class stays unexercised
+    rd = make_report(replay="D", order=[point(["5"], 7)])
+    re_ = make_report(replay="E", order=[point(["5"], 8)])
+    m2 = merge_reports(rd, re_)
     op2 = m2["update_order_points"][0]
-    assert op2["covered"] is True, op2
-    assert op2["cases_missing"] == [] and op2["tp_command"] is None, op2
-    assert m2["summary"]["order_cases_hit"] == "6/6", m2["summary"]
+    assert op2["covered"] is False and op2["tp_command"] is not None, op2
+    assert m2["summary"]["order_classes_exercised"] == "0/1", m2["summary"]
     print("ok test_merge_order_pair_cases")
 
 
@@ -540,9 +553,12 @@ def test_merge_cross_design_points():
     }, expr=a_expr(), order=[{
         "id": "order:1", "node": "1",
         "drivers": {"2": [[777, 9, 257]], "3": [[777, 9, 259]]},
-        "possible_orders": 2, "covered": True,
+        "verdict": "collapsed", "covered": True,
+        "classes": [{"id": "C0", "ordering_count": 2,
+                     "orderings": [["2", "3"], ["3", "2"]],
+                     "exercised_ticks": [3], "covered": True}],
         "events": [{"tick": 3, "simultaneous_drivers": ["2", "3"],
-                    "target_changed_same_tick": True, "changed_orders": 2}],
+                    "target_changed_same_tick": True}],
         "simultaneous_driver_ticks": [3], "tp_command": None}])
     rb = make_report(replay="B", ril_sha="b" * 16, components={
         "5": wire(["False"], sig="sig-merge"),

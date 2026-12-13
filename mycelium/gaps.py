@@ -99,11 +99,20 @@ def collect_gaps(report):
     for p in report.get("update_order_points") or []:
         if p.get("covered") or p.get("waived"):
             continue
-        missing = p.get("cases_missing") or []
-        if missing:
-            pairs = ", ".join(f"first %{i}, last %{j}" for i, j in missing)
+        classes = p.get("classes") or []
+        if not classes:
+            n_ev = len(p.get("simultaneous_driver_ticks") or [])
             row(p["node"])["gaps"].append(
-                f"order missing ({len(missing)}): " + pairs)
+                "order: loop-sensitive node, classes pending enumeration"
+                + (f" ({n_ev} same-tick event(s) observed)" if n_ev else ""))
+            continue
+        owed = [c["id"] for c in classes
+                if not c.get("covered") and not c.get("waived")]
+        if owed:
+            row(p["node"])["gaps"].append(
+                f"order: class {'/'.join(owed)} unexercised -- needs >=1 "
+                f"same-tick event among its {len(p.get('drivers') or [])} "
+                "drivers")
 
     for p in report.get("comparator_cover_points") or []:
         if p.get("covered") or p.get("waived"):
@@ -187,15 +196,20 @@ def collect_full_rows(report):
     # order points: the pair space is N(N-1) and can explode -- counts only
     for p in report.get("update_order_points") or []:
         r = row(p["node"])
-        wc = p.get("waived_cases") or []
-        if wc:
-            r["hits"].append(f"order waived ({len(wc)} pairs)")
-        if p.get("waived"):
-            continue
-        hit = p.get("cases_hit") or []
-        if hit:
-            exp = p.get("cases_expected") or []
-            r["hits"].append(f"order {len(hit)}/{len(exp)}")
+        wset = set(p.get("waived_classes") or [])
+        for c in p.get("classes") or []:
+            if c["id"] in wset or c.get("waived"):
+                r["hits"].append(f"order {c['id']} waived")
+            elif c.get("covered"):
+                verdict = p.get("verdict")
+                r["hits"].append(
+                    f"order {c['id']} exercised"
+                    + (f" ({verdict})" if verdict else ""))
+        if not (p.get("classes") or []) and (
+                p.get("simultaneous_driver_ticks") or []):
+            r["hits"].append(
+                f"order: {len(p['simultaneous_driver_ticks'])} event(s), "
+                "classes pending")
 
     # comparator points: the outcomes observed so far
     for p in report.get("comparator_cover_points") or []:

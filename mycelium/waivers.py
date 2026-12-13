@@ -2,9 +2,9 @@
 obligations.
 
 A waiver states that a specific coverage item -- a toggle edge, an
-expression input-case vector, an order (first,last) driver pair, a
-comparator condition -- does not need to be exercised, WITH a mandatory
-reason. Waived items leave the obligation (they leave `holes` /
+expression input-case vector, an order equivalence class, a comparator
+condition -- does not need to be exercised, WITH a mandatory reason. Waived
+items leave the obligation (they leave `holes` /
 `cases_missing`), are listed separately as `waived*` fields for audit, and
 are subtracted from summary denominators: the ratio answers "how much of
 what remains to be tested have I tested?", never silently forgiving a hole.
@@ -130,8 +130,7 @@ def _waive_toggle(comp, items, node, warnings):
 
 
 def _waive_point_cases(pt, items, node, what, warnings):
-    """Shared waiver logic for the case-space points (expression/order):
-    items are case vectors / (first,last) pairs."""
+    """Waiver logic for the expression case space: items are case vectors."""
     expected = [list(v) for v in pt.get("cases_expected") or []]
     waived = list(pt.get("waived_cases") or [])
     seen = {tuple(v) for v in waived}
@@ -167,6 +166,67 @@ def _recompute_case_point(pt, waived_set):
         pt["tp_command"] = None
 
 
+def _recompute_order_point(pt):
+    """Recompute an order point's covered/waived from its classes and
+    waived_classes. Undetermined points (classes pending enumeration) are
+    never auto-covered and never auto-waived."""
+    wset = set(pt.get("waived_classes") or [])
+    classes = pt.get("classes") or []
+    for c in classes:
+        c["waived"] = c["id"] in wset
+    if not classes:
+        pt["covered"] = False
+        return
+    required = [c for c in classes if c["id"] not in wset]
+    pt["covered"] = bool(required) and all(c.get("covered") for c in required)
+    pt["waived"] = not required
+    if pt["covered"] or pt["waived"]:
+        pt["tp_command"] = None
+
+
+def _waive_order_classes(pt, items, node, wid, warnings):
+    """Order waivers name equivalence classes (or 'all'). Undetermined
+    points (classes pending enumeration) can be waived as a whole -- the
+    waiver retires the node's order obligation until class enumeration
+    lands; flagged in warnings for audit."""
+    classes = pt.get("classes") or []
+    ids = [c["id"] for c in classes]
+    if not classes:
+        if items != "all":
+            warnings.append(
+                f"waiver {wid}: order point for %{node} has no classes yet; "
+                "only 'all' can waive it")
+            return 0
+        if pt.get("waived"):
+            return 0
+        pt["waived"] = True
+        pt["waived_classes"] = ["*"]
+        pt["covered"] = False
+        pt["tp_command"] = None
+        warnings.append(
+            f"waiver {wid}: order point for %{node} is undetermined "
+            "(classes pending enumeration); waived as a whole")
+        return 1
+    waived = list(pt.get("waived_classes") or [])
+    seen = set(waived)
+    todo = ids if items == "all" else items
+    added = 0
+    for cid in todo:
+        if cid not in ids:
+            warnings.append(
+                f"waiver {wid}: class {cid!r} is not an order class of "
+                f"%{node} (classes: {ids}); ignored")
+            continue
+        if cid not in seen:
+            waived.append(cid)
+            seen.add(cid)
+            added += 1
+    if added:
+        pt["waived_classes"] = sorted(waived)
+        _recompute_order_point(pt)
+    return added
+
+
 def apply_waivers(comp_cov, expr_points, order_points, cmp_points, waivers):
     """Apply loaded waivers to a report's components and cover points.
 
@@ -200,15 +260,23 @@ def apply_waivers(comp_cov, expr_points, order_points, cmp_points, waivers):
             if kind == "toggle":
                 if _waive_toggle(comp, items, node, warnings):
                     touched = True
-            elif kind in ("expression", "order"):
-                pt = (expr_by_node if kind == "expression"
-                      else order_by_node).get(node)
+            elif kind == "expression":
+                pt = expr_by_node.get(node)
                 if pt is None:
                     warnings.append(
-                        f"waiver {wid}: no {kind} point for %{node}; "
+                        f"waiver {wid}: no expression point for %{node}; "
                         "nothing to waive")
                     continue
                 if _waive_point_cases(pt, items, node, kind, warnings):
+                    touched = True
+            elif kind == "order":
+                pt = order_by_node.get(node)
+                if pt is None:
+                    warnings.append(
+                        f"waiver {wid}: no order point for %{node}; "
+                        "nothing to waive")
+                    continue
+                if _waive_order_classes(pt, items, node, wid, warnings):
                     touched = True
             elif kind == "comparator":
                 pt = cmp_by_node.get(node)

@@ -14,8 +14,35 @@ Glitch suppression (two independent mechanisms, both optional):
 import hashlib
 import json
 from collections import defaultdict
+from itertools import permutations
+from math import factorial
 
 from .flashback import read_varint
+
+
+def _cycle_nodes(circuit):
+    """Nodes sitting on a cycle in the driver graph (signal flow driver ->
+    component): a node is in the set iff following driver links from it can
+    return to it (self-loops included). Order points at acyclic nodes
+    collapse to one class (spec.py); cycle-touched points keep theirs
+    pending enumeration."""
+    adj = {name: sorted({d for d, _ss in comp.inputs
+                         if d in circuit.components})
+           for name, comp in circuit.components.items()}
+    in_cycle = set()
+    for start in adj:
+        seen = set()
+        stack = list(adj[start])
+        while stack:
+            w = stack.pop()
+            if w == start:
+                in_cycle.add(start)
+                break
+            if w in seen:
+                continue
+            seen.add(w)
+            stack.extend(adj.get(w, ()))
+    return in_cycle
 
 # coverage property per block name (MVP: redstone-relevant blocks)
 COV_PROP = {
@@ -984,23 +1011,19 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
         p for changes in tl.changes.values() for p, _old, _new in changes
     }
 
-    # ---- update-order observation points ----
-    # An order-SENSITIVE node is any merge node with >=2 distinct drivers:
-    # when two of its drivers change on the SAME tick, the node's intermediate
-    # state can depend on update order. Coverage semantics: the case space of
-    # a node is every ordered (first, last) driver pair -- N(N-1) cases,
-    # NOT N! interleavings (identical to full orderings for merges of up to
-    # 3 drivers; beyond that, middle positions are indistinguishable from
-    # batched packets and N! explodes: 5 drivers -> 120 cases). Each
-    # same-tick event whose changed drivers number k exercises all k(k-1)
-    # ordered pairs among them; a node is covered when every pair has been
-    # exercised in both positions. A circuit with no multi-driver merges has
-    # nothing to cover and reports 0/0.
-    # NOTE: vanilla batches same-section updates per tick into one
-    # ClientboundSectionBlocksUpdatePacket, so the intra-tick ORDER is not
-    # observable from the packet stream even when a simultaneity occurs --
-    # an exercised point flags the spot for simulation-level verification;
-    # it does not prove the order was correct.
+    # ---- update-order observation points: equivalence classes ----
+    # Superset model (see spec.py): every faithful backend processes a
+    # tick's pending changes in SOME order; the packet stream shows net
+    # per-tick state. Two orderings are equivalent when they produce
+    # identical observables -- the equivalence CLASS is the coverage unit,
+    # not the raw permutation. In an acyclic driver region the end-of-tick
+    # state is the unique fixed point of the combinational logic, so every
+    # ordering at the point is equivalent: ONE collapsed class, exercised
+    # by any same-tick event with >=2 changed drivers. Points touching a
+    # cycle (feedback) keep their classes pending enumeration -- verdict
+    # "undetermined". The scheduler-policy axis (pending ticks vs update
+    # cascades) is separate: backend waivers, not merge-order classes.
+    cycle_nodes = _cycle_nodes(circuit)
     order_points = []
     for cname in circuit.order:
         comp = circuit.components[cname]
@@ -1012,7 +1035,6 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
         if len(driver_locs) < 2:
             continue
         events = []
-        exercised_pairs = set()
         # drivers whose positions never appeared in any packet: a simultaneous
         # change involving them is undetectable, which explains a 0/N order
         # summary on circuits that plainly exercise simultaneity
@@ -1039,51 +1061,57 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
                     "simultaneous_drivers": changed_drivers,
                     "target_changed_same_tick": target_changed,
                 })
-                # an event whose k drivers changed on the same tick admits
-                # every ordered (first, last) pair among them: k(k-1) cases
-                for i in changed_drivers:
-                    for j in changed_drivers:
-                        if i != j:
-                            exercised_pairs.add((i, j))
-        # (first, last) pair case space: N(N-1) cases instead of N!
-        # interleavings. For merges of up to 3 drivers this is identical to
-        # enumerating full orderings; beyond that, middle positions are not
-        # distinguishable from batched packet streams anyway, and N! grows
-        # out of reach quickly (5 drivers -> 120 cases, 6 -> 720).
         all_drivers = sorted(driver_locs)
-        cases_expected = [[i, j] for i in all_drivers
-                          for j in all_drivers if i != j]
-        cases_hit = [pr for pr in cases_expected
-                     if tuple(pr) in exercised_pairs]
-        cases_missing = [pr for pr in cases_expected
-                         if tuple(pr) not in exercised_pairs]
-        covered = not cases_missing
+        exercised_ticks = [e["tick"] for e in events]
+        loop_sensitive = (cname in cycle_nodes
+                          or any(d in cycle_nodes for d in all_drivers))
+        if loop_sensitive:
+            verdict = "undetermined"
+            classes = []
+            covered = False
+            note = (
+                "loop-sensitive node: feedback makes orderings "
+                "observationally distinguishable; order classes are pending "
+                "enumeration"
+                + (f" -- {len(exercised_ticks)} same-tick event(s) already "
+                   "observed" if exercised_ticks else "")
+            )
+        else:
+            verdict = "collapsed"
+            n = len(all_drivers)
+            classes = [{
+                "id": "C0",
+                "ordering_count": factorial(n),
+                "orderings": ([list(p) for p in permutations(all_drivers)]
+                              if factorial(n) <= 24 else "all"),
+                "exercised_ticks": exercised_ticks,
+                "covered": bool(exercised_ticks),
+            }]
+            covered = bool(exercised_ticks)
+            note = (
+                f"acyclic driver region: all {n}! orderings of its drivers "
+                "are observationally equivalent (end-of-tick state is the "
+                "unique fixed point of the combinational logic), so the "
+                "point collapses to one class"
+                + (f" -- exercised at tick(s) {exercised_ticks}"
+                   if exercised_ticks else
+                   f" -- UNEXERCISED: flip >=2 of its {n} drivers on the "
+                   "same tick at least once (the simultaneity window is "
+                   "~50ms; driver path-length skew or server clocking can "
+                   "produce it)")
+            )
         order_points.append({
             "id": f"order:{cname}",
             "node": cname,
             "drivers": all_drivers,
             "drivers_unobserved": drivers_unobserved,
-            "cases_expected": cases_expected,
-            "cases_hit": cases_hit,
-            "cases_missing": cases_missing,
-            "simultaneous_driver_ticks": [e["tick"] for e in events],
+            "verdict": verdict,
+            "classes": classes,
+            "simultaneous_driver_ticks": exercised_ticks,
             "events": events,
             "covered": covered,
-            "order": "intra-tick-unknown" if covered else None,
             "tp_command": None if covered else tp_command(comp.locs, style),
-            "note": (
-                "vanilla batches same-section updates per tick; which "
-                "intra-tick order occurred is not observable from packets "
-                "-- each same-tick event exercises every (first, last) "
-                "driver pair among its changed drivers; verify this spot "
-                "in simulation"
-            ) if events else (
-                f"no two drivers changed on the same tick during the replay: "
-                f"order semantics unexercised -- {len(cases_expected)} "
-                f"(first, last) driver-pair cases to cover (the simultaneity "
-                f"window is ~50ms -- hard to hit by hand; driver path-length "
-                f"skew or MCHPRS clocking can produce it)"
-            ),
+            "note": note,
         })
 
     # Position alignment check: if the replay never touches any RIL component
@@ -1183,8 +1211,9 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
     expr_waived_cases = sum(len(p.get("waived_cases") or [])
                             for p in expression_points)
     order_waived_points = sum(1 for p in order_points if p.get("waived"))
-    order_waived_cases = sum(len(p.get("waived_cases") or [])
-                             for p in order_points)
+    order_waived_classes = sum(
+        sum(1 for c in (p.get("classes") or []) if c.get("waived"))
+        for p in order_points)
     cmp_waived_points = sum(1 for p in comparator_points if p.get("waived"))
     edges_hit_total = sum(len(c["edges_hit"]) for c in comp_cov.values())
     edges_expected_total = sum(len(c["edges_expected"])
@@ -1192,9 +1221,16 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
     expr_cases_hit = sum(len(p["cases_hit"]) for p in expression_points)
     expr_cases_total = sum(len(p["cases_expected"])
                            for p in expression_points)
-    order_cases_hit = sum(len(p["cases_hit"]) for p in order_points)
-    order_cases_total = sum(len(p["cases_expected"])
-                            for p in order_points)
+    order_classes_exercised = sum(
+        sum(1 for c in (p.get("classes") or [])
+            if c.get("covered") and not c.get("waived"))
+        for p in order_points)
+    order_classes_total = sum(
+        sum(1 for c in (p.get("classes") or []) if not c.get("waived"))
+        for p in order_points)
+    order_points_undetermined = sum(
+        1 for p in order_points
+        if p.get("verdict") == "undetermined" and not p.get("waived"))
     return {
         "meta": {
             "tool": "mycelium-mvp",
@@ -1237,11 +1273,12 @@ def build_report(circuit, timeline, total_ticks, tp_style="auto",
                 f"{sum(1 for p in order_points if p['covered'])}"
                 f"/{len(order_points) - order_waived_points}"
             ),
-            "order_cases_hit": (
-                f"{order_cases_hit}/{order_cases_total - order_waived_cases}"
+            "order_classes_exercised": (
+                f"{order_classes_exercised}/{order_classes_total}"
             ),
+            "order_points_undetermined": order_points_undetermined,
             "order_waived_points": order_waived_points,
-            "order_waived_cases": order_waived_cases,
+            "order_waived_classes": order_waived_classes,
             "comparator_points_covered": (
                 f"{sum(1 for p in comparator_points if p['covered'])}"
                 f"/{len(comparator_points) - cmp_waived_points}"

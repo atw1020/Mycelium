@@ -98,6 +98,10 @@ def _gated_points(points, trust_fn):
         for k in _EVIDENCE_KEYS:
             if k in q:
                 q[k] = []
+        if "classes" in q:
+            # order-point evidence lives in the classes (exercised ticks)
+            q["classes"] = [dict(c, exercised_ticks=[], covered=False)
+                            for c in q["classes"]]
         q["covered"] = False
         out.append(q)
     return out
@@ -346,23 +350,16 @@ def _merge_points_by_key(points_a, points_b, key_fn, merge_one):
     return [by_key[k] for k in order]
 
 
-def _order_pairs_from(drivers):
-    """Every ordered (first, last) driver pair over a driver list/dict."""
-    ids = list(drivers) if isinstance(drivers, (dict, list)) else []
-    return [[i, j] for i in ids for j in ids if i != j]
-
-
 def _merge_order_points(points_a, la, points_b, lb):
-    """Union order points per node at (first, last) pair granularity.
+    """Union order points per node at equivalence-class granularity.
 
-    A node's case space is every ordered (first, last) driver pair
-    (N(N-1) cases, not N! interleavings): an event whose k drivers changed
-    on the same tick exercises all k(k-1) ordered pairs among them, and a
-    node is covered only when EVERY pair has been exercised in both
-    positions. Evidence is unioned across sources (per-event details keep
-    their source labels; tick numbers are per-replay). Expected cases come
-    from the sources when stored, else derive from the driver list -- so
-    legacy/hand-written points without case fields still merge correctly.
+    A collapsed point carries one class (C0); its exercised ticks union
+    across sources and a point is covered when every non-waived class has
+    been exercised in some source. Classes match by id, so the same driver
+    set always yields the same class structure; verdict and structure come
+    from the first source that carries them (a disagreement is flagged).
+    Legacy sources without classes contribute their events for the record
+    but cannot credit class coverage on their own.
     """
     by_node, out = {}, []
     for label, points in ((la, points_a), (lb, points_b)):
@@ -370,27 +367,50 @@ def _merge_order_points(points_a, la, points_b, lb):
             node = p.get("node")
             q = by_node.get(node)
             if q is None:
-                expected = (p.get("cases_expected")
-                            or _order_pairs_from(p.get("drivers")))
+                classes = [dict(c,
+                                exercised_ticks=sorted(
+                                    set(c.get("exercised_ticks") or [])),
+                                covered=bool(c.get("exercised_ticks")))
+                           for c in (p.get("classes") or [])]
+                if p.get("covered") and not any(
+                        c["exercised_ticks"] for c in classes):
+                    # source asserts coverage without per-tick detail:
+                    # credit its classes, so a merged report never scores
+                    # below a source
+                    for c in classes:
+                        c["covered"] = True
                 q = {
                     "id": f"order:{node}",
                     "node": node,
                     "drivers": p.get("drivers"),
-                    "cases_expected": [list(pr) for pr in expected],
-                    "cases_hit": [],
-                    "covered": False,
+                    "drivers_unobserved": list(
+                        p.get("drivers_unobserved") or []),
+                    "verdict": p.get("verdict"),
+                    "classes": classes,
+                    "covered": bool(p.get("covered")),
                     "events": [],
+                    "note": p.get("note"),
                     "tp_command": p.get("tp_command"),
                 }
                 by_node[node] = q
                 out.append(q)
             else:
-                stored = p.get("cases_expected")
-                if stored and [list(pr) for pr in stored] != q["cases_expected"]:
-                    q["warning"] = ("cases_expected differs between sources; "
+                if (p.get("verdict") and q.get("verdict")
+                        and p["verdict"] != q["verdict"]):
+                    q["warning"] = ("verdict differs between sources; "
                                     "kept first")
-            if q["tp_command"] is None:
-                q["tp_command"] = p.get("tp_command")
+                if q["tp_command"] is None:
+                    q["tp_command"] = p.get("tp_command")
+                for c in p.get("classes") or []:
+                    qc = next((x for x in q["classes"]
+                               if x["id"] == c["id"]), None)
+                    if qc is None:
+                        q["classes"].append(dict(c))
+                        continue
+                    ticks = (set(qc.get("exercised_ticks") or [])
+                             | set(c.get("exercised_ticks") or []))
+                    qc["exercised_ticks"] = sorted(ticks)
+                    qc["covered"] = bool(ticks) or bool(qc.get("covered"))
             events = p.get("events")
             if events is None and p.get("tick") is not None:
                 # legacy per-event format (pre per-node points)
@@ -399,51 +419,33 @@ def _merge_order_points(points_a, la, points_b, lb):
                     "simultaneous_drivers": p.get("simultaneous_drivers") or [],
                     "target_changed_same_tick": p.get("target_changed_same_tick"),
                 }]
-            hit = {tuple(pr) for pr in (p.get("cases_hit") or [])}
             for e in events or []:
                 e2 = dict(e)
                 e2.setdefault("source", label)
                 q["events"].append(e2)
-                sd = e2.get("simultaneous_drivers") or []
-                hit |= {(i, j) for i in sd for j in sd if i != j}
-            if p.get("covered") and not (events or p.get("cases_hit")):
-                # legacy/hand-written point asserting coverage without
-                # per-event detail: credit the full pair space, so a merged
-                # report never scores below a source
-                hit |= {tuple(pr) for pr in q["cases_expected"]}
-            prev = {tuple(pr) for pr in q["cases_hit"]} | hit
-            q["cases_hit"] = [list(pr) for pr in q["cases_expected"]
-                              if tuple(pr) in prev]
-            # waived (first,last) pairs union across sources; coverage and
-            # missing cases are recomputed once, after the loop
-            wset = {tuple(pr) for pr in (p.get("waived_cases") or [])}
+            wset = set(p.get("waived_classes") or [])
             if wset:
-                cur = {tuple(pr) for pr in (q.get("waived_cases") or [])}
-                q["waived_cases"] = [
-                    list(pr) for pr in q["cases_expected"]
-                    if tuple(pr) in (cur | wset)]
+                cur = set(q.get("waived_classes") or [])
+                q["waived_classes"] = sorted(cur | wset)
     for q in out:
-        hit = {tuple(pr) for pr in q["cases_hit"]}
-        wset = {tuple(pr) for pr in (q.get("waived_cases") or [])}
-        required = [pr for pr in q["cases_expected"] if tuple(pr) not in wset]
-        q["cases_missing"] = [list(pr) for pr in required
-                              if tuple(pr) not in hit]
-        q["covered"] = bool(required) and not q["cases_missing"]
-        q["waived"] = not required
         q["simultaneous_driver_ticks"] = [e["tick"] for e in q["events"]]
-        q["order"] = "intra-tick-unknown" if q["covered"] else None
-        q["note"] = (
-            "order coverage waived for this node (see waived_cases and "
-            "meta.waivers for the justification)"
-        ) if q["waived"] else (
-            "vanilla batches same-section updates per tick; intra-tick order "
-            "is not observable from packets; cases are (first, last) driver "
-            "pairs"
-        ) if q["covered"] or q["events"] else (
-            "no two drivers changed on the same tick in either replay: order "
-            "semantics unexercised"
-        )
-        if q["covered"] or q["waived"]:
+        classes = q.get("classes") or []
+        wset = set(q.get("waived_classes") or [])
+        if classes:
+            for c in classes:
+                c["waived"] = c["id"] in wset
+            required = [c for c in classes if c["id"] not in wset]
+            q["covered"] = bool(required) and all(
+                c.get("covered") for c in required)
+            q["waived"] = not required
+        else:
+            q["covered"] = False
+            q.setdefault("waived", False)
+        if q.get("waived"):
+            q["note"] = ("order coverage waived for this node (see "
+                         "waived_classes and meta.waivers for the "
+                         "justification)")
+        if q["covered"] or q.get("waived"):
             q["tp_command"] = None
     out.sort(key=lambda q: str(q.get("node") or ""))
     return out
@@ -592,20 +594,25 @@ def _remap_source_points(a, id_map):
             events.append(e2)
         if events is None:
             continue
-        cases = {}
+        classes = p.get("classes")
         drop = False
-        for key in ("cases_expected", "cases_hit", "cases_missing",
-                    "waived_cases"):
-            v = p.get(key)
-            if isinstance(v, list):
-                if any(x not in id_map for pr in v for x in pr):
-                    drop = True
-                    break
-                cases[key] = [[id_map[x] for x in pr] for pr in v]
+        new_classes = classes
+        if isinstance(classes, list):
+            new_classes = []
+            for c in classes:
+                c2 = dict(c)
+                ords = c2.get("orderings")
+                if isinstance(ords, list):
+                    if any(x not in id_map for o in ords for x in o):
+                        drop = True
+                        break
+                    c2["orderings"] = [[id_map[x] for x in o] for o in ords]
+                new_classes.append(c2)
         if drop:
             continue
         q = dict(p)
-        q.update(cases)
+        if new_classes is not None:
+            q["classes"] = new_classes
         q["node"] = id_map[node]
         q["drivers"] = ndrv
         q["events"] = events
@@ -768,8 +775,19 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
     expr_waived_points = sum(1 for p in expr if p.get("waived"))
     expr_waived_cases = sum(len(p.get("waived_cases") or []) for p in expr)
     order_waived_points = sum(1 for p in order_pts if p.get("waived"))
-    order_waived_cases = sum(len(p.get("waived_cases") or [])
-                             for p in order_pts)
+    order_waived_classes = sum(
+        sum(1 for c in (p.get("classes") or []) if c.get("waived"))
+        for p in order_pts)
+    order_classes_exercised = sum(
+        sum(1 for c in (p.get("classes") or [])
+            if c.get("covered") and not c.get("waived"))
+        for p in order_pts)
+    order_classes_total = sum(
+        sum(1 for c in (p.get("classes") or []) if not c.get("waived"))
+        for p in order_pts)
+    order_points_undetermined = sum(
+        1 for p in order_pts
+        if p.get("verdict") == "undetermined" and not p.get("waived"))
     cmp_waived_points = sum(1 for p in cmp_pts if p.get("waived"))
     summary = {
         "unobserved_nodes": [
@@ -799,13 +817,12 @@ def merge_reports(a, b, label_a=None, label_b=None, origin_a=None, origin_b=None
             f"{sum(1 for p in order_pts if p.get('covered'))}"
             f"/{len(order_pts) - order_waived_points}"
         ),
-        "order_cases_hit": (
-            f"{sum(len(p.get('cases_hit') or []) for p in order_pts)}"
-            f"/{sum(len(p.get('cases_expected') or []) for p in order_pts) - order_waived_cases}"
+        "order_classes_exercised": (
+            f"{order_classes_exercised}/{order_classes_total}"
         ),
-
+        "order_points_undetermined": order_points_undetermined,
         "order_waived_points": order_waived_points,
-        "order_waived_cases": order_waived_cases,
+        "order_waived_classes": order_waived_classes,
         "comparator_points_covered": (
             f"{sum(1 for p in cmp_pts if p.get('covered'))}"
             f"/{len(cmp_pts) - cmp_waived_points}"),

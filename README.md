@@ -26,8 +26,8 @@ python -m mycelium report ... --clock-sync          # only set_time-aligned samp
 # 3c. print a per-component coverage summary from a report -- works on
 #     report, merged, and live-mode reports alike: node, location, a /tp
 #     command to teleport to it, a STATUS column, a HIT column (hit toggle
-#     edges, hit expression vectors, order pairs, comparator outcomes,
-#     waived items), and the exact missing items (edges, vectors, pairs).
+#     edges, hit expression vectors, order classes, comparator outcomes,
+#     waived items), and the exact missing items (edges, vectors, classes).
 #     --missing prints only the components that still owe coverage
 python -m mycelium summary report.json
 python -m mycelium summary report.json --missing
@@ -159,27 +159,28 @@ merged (state ids differ).
   state) and excluded from evaluation.
 - **update order**: per-node cover points for **order-sensitive** nodes —
   merge nodes with >=2 distinct drivers, where a same-tick change of two
-  drivers can make the node's intermediate state depend on update order.
-  A node's case space is every ordered **(first, last) driver pair** —
-  N(N-1) cases, not N! interleavings. For merges of up to 3 drivers this is
-  identical to enumerating full orderings; beyond that, middle positions are
-  indistinguishable from batched packets anyway and N! grows out of reach
-  quickly (5 drivers -> 120 cases, 6 -> 720). Each same-tick event whose
-  changed drivers number k exercises all k(k-1) ordered pairs among them;
-  a node is covered when every pair has been exercised in both positions
-  (`cases_expected` / `cases_hit` / `cases_missing` mirror the expression
-  points' schema). A circuit with no multi-driver merges reports `0/0`
-  (nothing to cover); an unexercised merge reports e.g. `0/1` nodes with a
-  `/tp` to go try it (the window is ~50ms — driver path-length skew or
+  drivers can make the node's state depend on update order. Coverage is
+  defined against the **superset model** (see `mycelium/spec.py`): every
+  redstone-faithful backend processes a tick's pending changes in SOME
+  order, and two orderings are equivalent when they produce identical
+  observable (net-per-tick) state — the equivalence **class** is the
+  coverage unit. In an acyclic driver region the end-of-tick state is the
+  unique fixed point of the combinational logic, so every ordering at the
+  point is equivalent: the point **collapses** to one class (`verdict:
+  "collapsed"`), exercised by any same-tick event with >=2 changed drivers.
+  Points touching a cycle (feedback — clocked circuits, torch rings) get
+  `verdict: "undetermined"`: feedback makes orderings observable, and
+  class enumeration for them is pending. A circuit with no multi-driver
+  merges reports `0/0`; an unexercised merge reports e.g. `0/1` nodes with
+  a `/tp` to go try it (the window is ~50ms — driver path-length skew or
   MCHPRS clocking can produce it).
-  NOTE: vanilla batches same-section updates per tick into one
-  `ClientboundSectionBlocksUpdatePacket`, so the intra-tick ORDER is not
-  observable from packets even when a simultaneity occurs; covered points
-  are flagged `intra-tick-unknown` — they mark spots to verify in
-  simulation, they do not prove the order was correct. For commutative
-  merges (lamp/OR, comparator/max, torch "any powered") the tick-boundary
-  outcome is usually order-independent; order matters when quench timing,
-  pulses, or memory are involved.
+  Two axes stay OUT of the merge-order classes on purpose: the
+  scheduler-policy axis (pending ticks vs update cascades — a backend
+  property, addressed by per-backend waivers) and backend quirks (waivers).
+  Vanilla batches same-section updates per tick into one
+  `ClientboundSectionBlocksUpdatePacket`, so intra-tick transients are
+  never visible in packets — coverage here is about what the net-per-tick
+  stream can and cannot distinguish, per the spec model.
 
 ## Glitch suppression
 
@@ -232,7 +233,8 @@ untouched (they flag simultaneity, not value evidence).
     "toggle_edges_total": 20,
     "expression_points_covered": "0/1",   // merge nodes fully covered
     "expression_cases_hit": "2/3",        // canonical input-case vectors
-    "update_order_points": "0/1",   // exercised / order-sensitive nodes
+    "update_order_points": "0/1",   // covered / order-sensitive nodes
+    "order_classes_exercised": "0/1",  // exercised / total non-waived classes
     "comparator_points_covered": "4/4",
     "glitches_suppressed": 1,
     // set when only SOME RIL positions appear in packets: possible RIL/world
@@ -276,10 +278,18 @@ untouched (they flag simultaneity, not value evidence).
                            // a simultaneity involving them is undetectable,
                            // which explains a 0/N order summary
                            "drivers_unobserved": [],
-                           // case space = every ordered (first, last) driver
-                           // pair: N(N-1) cases, not N! interleavings
-                           "cases_expected": [["5", "7"], ["7", "5"]],
-                           "cases_hit": [], "cases_missing": [["5", "7"], ["7", "5"]],
+                           // verdict: "collapsed" (acyclic: all orderings
+                           // equivalent -> one class) or "undetermined"
+                           // (cycle-touched: classes pending enumeration)
+                           "verdict": "collapsed",
+                           // equivalence classes over sub-tick orderings:
+                           // orderings are the full permutations (or "all"
+                           // when k! > 24); exercised_ticks are the ticks
+                           // where >=2 drivers changed together
+                           "classes": [{"id": "C0", "ordering_count": 2,
+                                        "orderings": [["5", "7"], ["7", "5"]],
+                                        "exercised_ticks": [],
+                                        "covered": false}],
                            "covered": false, "events": [],
                            "simultaneous_driver_ticks": [],
                            "tp_command": "/tp 116.5 8.5 111.5", ...}],
@@ -373,7 +383,7 @@ python -m mycelium report --ril circuit.ril --replay replay --waivers waivers.js
    "target": {"node": "1"},
    "what": "order",          // toggle | expression | order | comparator | all
    "items": "all",           // or an explicit list of edges / case vectors /
-                             // (first,last) pairs / conditions
+                             // order class ids / conditions
    "id": "order-sim",        // optional label
    "author": "idw", "date": "2026-12-10"}
 ]}
@@ -387,7 +397,8 @@ Semantics:
   and/or by exact `locs` (id-independent; survives re-dumps that renumber
   nodes). Unresolvable targets are reported under `meta.waivers.unmatched`.
 - Waived items leave `holes` / `cases_missing` (components/points gain
-  `waived_edges` / `waived_cases` / `waived_conditions`), summary
+  `waived_edges` / `waived_cases` / `waived_classes` /
+  `waived_conditions`), summary
   denominators shrink by the waived counts (reported as `*_waived` summary
   keys and `(N waived)` console annotations), and a point whose ENTIRE
   obligation is waived is marked `waived: true` — excluded from both sides
@@ -399,9 +410,11 @@ Semantics:
 - **Merges preserve waivers**: waived lists union across sources, covered
   flags recompute from the union, and the audit record
   (`meta.waivers`: applied/unmatched/warnings, with reasons) carries
-  forward. Cross-design merges remap waived order pairs through the
-  structural `id_remap` and drop them when a driver was retired — a waiver
-  about the old wiring does not follow the component into a new design.
+  forward. Cross-design merges carry order waivers through unchanged
+  (class ids are design-independent; the ordering space itself is remapped
+  through the structural `id_remap`, and a point is dropped when an
+  ordering references a retired driver) — a waiver about the old wiring
+  does not follow the component into a new design.
 - Waivers apply at `report` time (per replay, against that replay's RIL);
   already-stamped reports keep their waiver annotations through merges.
 

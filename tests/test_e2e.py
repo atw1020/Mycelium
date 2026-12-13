@@ -235,8 +235,8 @@ def test_summary_table_cli():
             "NODE", "TYPE", "LOC", "TP", "STATUS", "HIT", "MISSING"], out
         # the fixture wire's proven-0->15 edge leaves 0->15 as a hole
         assert "toggle: 0\u219215" in out, out
-        # node 4 is the only 2-driver merge; its order pair is uncovered
-        assert "order missing" in out and "first %" in out, out
+        # node 4 is the only 2-driver merge; its order class is unexercised
+        assert "class C0 unexercised" in out, out
         assert "%4" in out, out  # AND torch: expr/order gaps
         # --missing: the gaps-only table, no STATUS/HIT columns
         sys.argv = ["mycelium", "summary", str(out_json), "--missing"]
@@ -571,12 +571,12 @@ circuit @ord {
     assert rep["summary"]["update_order_points"] == "1/1", rep["summary"]
     op = {p["node"]: p for p in rep["update_order_points"]}["m"]
     assert op["covered"] is True, op
-    assert op["order"] == "intra-tick-unknown", op
-    # 2-driver merge: the (first, last) pair space IS the full ordering
-    # (2 cases -- N(N-1) coincides with N! for merges of up to 3 drivers)
-    assert op["cases_expected"] == [["a", "b"], ["b", "a"]], op
-    assert op["cases_hit"] == [["a", "b"], ["b", "a"]], op
-    assert op["cases_missing"] == [], op
+    # acyclic 2-driver merge: one collapsed class over both orderings
+    assert op["verdict"] == "collapsed", op
+    cls = op["classes"][0]
+    assert cls["id"] == "C0" and cls["ordering_count"] == 2, op
+    assert sorted(cls["orderings"]) == [["a", "b"], ["b", "a"]], op
+    assert cls["exercised_ticks"] == [1] and cls["covered"] is True, op
     assert len(op["events"]) == 1 and op["events"][0]["tick"] == 1, op
     ev = op["events"][0]
     assert sorted(ev["simultaneous_drivers"]) == ["a", "b"], ev
@@ -584,7 +584,7 @@ circuit @ord {
     print("ok test_update_order_exercised")
 
 
-def test_order_pair_case_space():
+def test_order_class_case_space():
     """A 4-driver merge's case space is the O(N^2) (first, last) pair set
     (12 cases), not 4! interleavings (24): one same-tick event of three
     drivers exercises the 6 pairs among them, and the pair-with-d half
@@ -609,16 +609,18 @@ circuit @ord4 {
     tl.apply(0, [((11, 8, 9), lit), ((11, 8, 10), lit), ((11, 8, 11), lit)])
     rep = build_report(circuit, tl, 1)
     op = {p["node"]: p for p in rep["update_order_points"]}["m"]
-    drivers = ["a", "b", "c", "d"]
-    expected = [[i, j] for i in drivers for j in drivers if i != j]
-    assert len(op["cases_expected"]) == 12, op["cases_expected"]
-    assert op["cases_expected"] == expected, op["cases_expected"]
-    assert len(op["cases_hit"]) == 6 and len(op["cases_missing"]) == 6, op
-    assert op["covered"] is False, op
+    # 4 drivers, one collapsed class over all 4! orderings: a,b,c changing
+    # on the same tick EXERCISES it -- d's silence is irrelevant to the
+    # merge ordering (a constant driver holds its position)
+    assert op["verdict"] == "collapsed", op
+    cls = op["classes"][0]
+    assert cls["ordering_count"] == 24, op
+    assert len(cls["orderings"]) == 24, op
+    assert cls["exercised_ticks"] == [0] and cls["covered"] is True, op
+    assert op["covered"] is True and op["tp_command"] is None, op
     assert "d" in op["drivers_unobserved"], op
-    assert rep["summary"]["order_cases_hit"] == "6/12", rep["summary"]
-    assert op["tp_command"] is not None  # not covered: stimulus still wanted
-    print("ok test_order_pair_case_space")
+    assert rep["summary"]["order_classes_exercised"] == "1/1", rep["summary"]
+    print("ok test_order_class_case_space")
 
 
 def test_wall_torch_equivalence():
@@ -675,7 +677,7 @@ def main():
     test_toggle_edge_semantics()
     test_order_point_first_seen_simultaneity()
     test_update_order_exercised()
-    test_order_pair_case_space()
+    test_order_class_case_space()
     test_wall_torch_equivalence()
     test_default_blockdata_is_1218()
     test_decode_failure_aborts_report()
@@ -728,10 +730,12 @@ def main():
         op = report["update_order_points"][0]
         assert op["node"] == "4" and op["covered"] is False and op["events"] == []
         assert op["tp_command"] == "/tp 116.5 8.5 111.5"
-        # 2 drivers -> 2 (first, last) pair cases, none exercised
-        assert op["cases_expected"] == [["5", "7"], ["7", "5"]], op
-        assert op["cases_hit"] == [] and op["covered"] is False, op
-        assert op["cases_missing"] == [["5", "7"], ["7", "5"]], op
+        # 2 drivers -> one collapsed class over both orderings, unexercised
+        assert op["verdict"] == "collapsed", op
+        cls = op["classes"][0]
+        assert cls["ordering_count"] == 2, op
+        assert sorted(cls["orderings"]) == [["5", "7"], ["7", "5"]], op
+        assert cls["exercised_ticks"] == [] and cls["covered"] is False, op
 
         # TP commands for components missing coverage
         rep0 = report["components"]["0"]  # unobserved repeater
