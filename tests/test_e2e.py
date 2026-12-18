@@ -23,7 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from mycelium.flashback import MAGIC
-from mycelium.protocol import decode_packet
+from mycelium.protocol import block_packet_ids, decode_packet
 from mycelium.ril import parse_ril, pick_circuit
 from mycelium.coverage import WorldTimeline, build_report
 from mycelium.cli import main as cli_main
@@ -56,9 +56,12 @@ def pack_pos(x, y, z):
     return v
 
 
-def block_update_frame(state_id, x, y, z):
+def block_update_frame(state_id, x, y, z, table=None):
+    """One BlockUpdate play packet; the wire id moved between protocol
+    generations (8 on 1.21.x, 9 on 1.20.4), so resolve it from the table."""
+    pid = block_packet_ids(table)[0] if table is not None else 8
     return (
-        write_varint(8)
+        write_varint(pid)
         + pack_pos(x, y, z).to_bytes(8, "big", signed=True)
         + write_varint(state_id)
     )
@@ -89,7 +92,7 @@ def build_fake_replay(dirpath, table):
     W = (115, 8, 111)
 
     def pkt(state, pos):
-        return block_update_frame(state, *pos)
+        return block_update_frame(state, *pos, table=table)
 
     actions = ["flashback:action/next_tick", "flashback:action/game_packet"]
     entries = []  # (action_name, payload)
@@ -292,7 +295,7 @@ def test_decode_failure_aborts_report():
     with tempfile.TemporaryDirectory() as tmp:
         replay = build_fake_replay(Path(tmp) / "replay", table)
         # append a corrupt entry: block_update id with a truncated body
-        bad = write_varint(8) + b"\x00\x00\x00"  # 3 bytes: too short for pos
+        bad = write_varint(block_packet_ids(table)[0]) + b"\x00\x00\x00"  # too short for pos
         c0 = replay / "c0.flashback"
         c0.write_bytes(c0.read_bytes()
                        + write_varint(1) + struct.pack(">i", len(bad)) + bad)

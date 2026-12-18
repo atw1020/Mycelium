@@ -5,10 +5,7 @@ from pathlib import Path
 
 from .ril import parse_ril, pick_circuit, ril_fingerprint
 from .flashback import load_replay
-from .protocol import (
-    decode_packet, read_varint,
-    PACKET_BLOCK_UPDATE, PACKET_SECTION_BLOCKS_UPDATE, PACKET_BLOCK_ENTITY_DATA,
-)
+from .protocol import decode_packet, read_varint, block_packet_ids
 from .coverage import WorldTimeline, build_report, scan_clock_ticks
 from .merge import merge_reports, source_label
 
@@ -33,8 +30,9 @@ def cmd_report(args):
     # timeline can flag genuine stream/world type divergences (wall torches
     # are alias-equivalent to torches and no longer flagged)
     from .coverage import ril_expected_types
-    block_ids = {PACKET_BLOCK_UPDATE, PACKET_SECTION_BLOCKS_UPDATE,
-                 PACKET_BLOCK_ENTITY_DATA}
+    # per-table wire ids -- they moved between protocol generations, so the
+    # table (not constants) decides which packets carry block changes
+    block_ids = set(block_packet_ids(table))
     known_ids = set(table.get("packet_ids", {}).values())
 
     # --replay is repeatable: score each replay against the RIL and fold the

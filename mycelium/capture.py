@@ -6,13 +6,25 @@ machines, unwraps the play-state compression framing, and yields the
 clientbound block-change packet frames (id-prefixed -- the same shape as
 Flashback game_packet payloads) for the coverage pipeline.
 
-Packet IDs and the login flow are verified against MCHPRS
-mc_data/packets.json (protocol 772) and crates/core/src/server.rs:
-  clientbound login:   0x00 disconnect, 0x02 login_finished, 0x03 compression
-  serverbound login:   0x00 login_start, 0x03 login_acknowledged
-  clientbound config:  0x03 finish_configuration -> play
-  play clientbound:    0x06 block_entity_data, 0x08 block_update,
-                       0x4d section_blocks_update
+Packet IDs and the login flow are PER-PROTOCOL (PROTOCOL_PROFILES below):
+they MOVED between generations, and hardcoding one generation silently
+bricked the other. Verified profiles:
+  765 (MCHPRS_IO 1.20.4) -- crates/network/src/packets/{clientbound,
+      serverbound,mod}.rs, cross-checked against a real Replay Mod capture
+      of that server (AND-gate lever/torch flips decode exactly):
+      cb login 0x00 disconnect / 0x02 login_finished / 0x03 compression;
+      sb login 0x00 login_start / 0x03 login_acknowledged;
+      cb config 0x02 finish_configuration -> play (0x02 is NOT a disconnect
+      here -- a 772-oriented machine read it as one, marked the stream done
+      at the config->play boundary, and ignored every play packet silently);
+      play cb 0x07 block_entity_data / 0x09 block_update /
+      0x47 section_blocks_update (fixed-long section header).
+  772 (MCHPRS 1.21.8) -- mc_data/packets.json + crates/core/src/server.rs:
+      cb login 0x00 disconnect / 0x02 login_finished / 0x03 compression;
+      sb login 0x00 login_start / 0x03 login_acknowledged;
+      cb config 0x03 finish_configuration -> play, 0x02 disconnect;
+      play cb 0x06 block_entity_data / 0x08 block_update /
+      0x4d section_blocks_update
 Compression (verified in crates/network/src/packets/mod.rs write_compressed/
 read_compressed): after the server's SetCompression, every packet in BOTH
 directions is framed [VarInt packet_length][VarInt data_length][data];
@@ -79,8 +91,46 @@ def unsupported_linktype(network):
     return (f"tcpdump reports linktype {linktype_note(network)}, which this "
             f"parser does not handle -- no packets will ever decode{hint}")
 
-# clientbound play-state packets that carry block changes
-BLOCK_PACKET_IDS = frozenset((6, 8, 0x4d))
+# Per-protocol state-machine ids and block packet ids (clientbound
+# play-state packets that carry block changes). Sources for each profile are
+# in the module docstring. Unknown protocols fall back to DEFAULT_PROFILE
+# with a loud warning instead of failing silently.
+PROTOCOL_PROFILES = {
+    765: {
+        "name": "1.20.4",
+        "cb_login_disconnect": 0x00,
+        "cb_login_success": 0x02,
+        "cb_login_compression": 0x03,
+        "midjoin_max_pid": 0x05,
+        "sb_login_ack": 0x03,
+        "sb_config_ack": 0x02,
+        "cb_config_finish": 0x02,
+        # 765 configuration has no disconnect id (0x00 is a plugin message)
+        "cb_config_disconnect": None,
+        "block_ids": frozenset((0x07, 0x09, 0x47)),
+    },
+    772: {
+        "name": "1.21.8",
+        "cb_login_disconnect": 0x00,
+        "cb_login_success": 0x02,
+        "cb_login_compression": 0x03,
+        "midjoin_max_pid": 0x05,
+        "sb_login_ack": 0x03,
+        "sb_config_ack": 0x03,
+        "cb_config_finish": 0x03,
+        "cb_config_disconnect": 0x02,
+        "block_ids": frozenset((0x06, 0x08, 0x4d)),
+    },
+}
+
+DEFAULT_PROFILE = PROTOCOL_PROFILES[772]
+
+
+def profile_for(protocol):
+    """(profile, verified) for a handshake protocol version."""
+    profile = PROTOCOL_PROFILES.get(protocol)
+    return (profile if profile is not None else DEFAULT_PROFILE,
+            profile is not None)
 
 
 def write_varint(v):
@@ -243,7 +293,7 @@ class MCParser:
     clientbound play-state block packets, ("meta", str) for lifecycle
     events (protocol detected, compression on, play started, ...)."""
 
-    def __init__(self, direction, stream):
+    def __init__(self, direction, stream, profile=None):
         self.direction = direction  # "cb" (server->client) or "sb"
         self.stream = stream
         self.out = []
@@ -252,8 +302,10 @@ class MCParser:
         self.compressed = False
         self.desynced = False
         self.protocol = None
+        self.profile = (profile if profile is not None else DEFAULT_PROFILE)
         self.on_compress = None       # connection wiring: cb SetCompression
         self.on_login_ack = None      # connection wiring: sb ack -> cb config
+        self.on_protocol = None       # connection wiring: handshake -> profile
         self._retried_uncompressed = False
         self._warned_midjoin = False
 
@@ -374,31 +426,37 @@ class MCParser:
             else:
                 # status ping or another intent: no play traffic follows
                 self.state = "ignored"
+            if self.on_protocol:
+                self.on_protocol(proto)
         elif self.state == "login":
-            if pid == 0x03:
+            if pid == self.profile["sb_login_ack"]:
                 self.state = "config"
                 if self.on_login_ack:
                     self.on_login_ack()
-        elif self.state == "config" and pid == 0x03:
+        elif (self.state == "config"
+              and pid == self.profile["sb_config_ack"]):
             self.state = "play"  # client finished configuration
         # play serverbound packets carry no coverage signal
 
     def _handle_cb(self, pid, frame, rest):
+        prof = self.profile
         if self.state == "login":
-            if pid == 0x03:  # SetCompression: framing switches AFTER this
+            if pid == prof["cb_login_compression"]:
+                # SetCompression: framing switches AFTER this
                 self.compressed = True
                 self.out.append(("meta", "compression enabled"))
                 if self.on_compress:
                     self.on_compress()
-            elif pid == 0x02:
+            elif pid == prof["cb_login_success"]:
                 self.out.append(("meta", "login finished"))
-            elif pid == 0x00:
+            elif pid == prof["cb_login_disconnect"]:
                 self.out.append(("meta", "server disconnected during login"))
                 self.state = "done"
-            elif pid > 0x05 and not self._warned_midjoin:
-                # 0x00-0x05 are the only login-state ids; anything else here
-                # means the capture started mid-connection: the login
-                # packets were missed, so this stream never reaches play
+            elif pid > prof["midjoin_max_pid"] and not self._warned_midjoin:
+                # ids at/below midjoin_max_pid are the only login-state ids;
+                # anything else here means the capture started
+                # mid-connection: the login packets were missed, so this
+                # stream never reaches play
                 self._warned_midjoin = True
                 self.out.append(("meta",
                                  f"packet id {pid:#x} seen while in login "
@@ -406,13 +464,14 @@ class MCParser:
                                  "after the client connected; restart "
                                  "'mycelium live' before connecting"))
         elif self.state == "config":
-            if pid == 0x03:  # finish_configuration
+            if pid == prof["cb_config_finish"]:  # finish_configuration
                 self.state = "play"
                 self.out.append(("meta", "play state: scoring block updates"))
-            elif pid == 0x02:
+            elif (prof["cb_config_disconnect"] is not None
+                  and pid == prof["cb_config_disconnect"]):
                 self.state = "done"
         elif self.state == "play":
-            if pid in BLOCK_PACKET_IDS:
+            if pid in prof["block_ids"]:
                 # the id-prefixed frame is decode_packet's input shape
                 self.out.append(("frame", frame))
 
@@ -454,6 +513,7 @@ class ConnectionParser:
         self.cb_parser.on_compress = (
             lambda: setattr(self.sb_parser, "compressed", True))
         self.sb_parser.on_login_ack = self._on_sb_ack
+        self.sb_parser.on_protocol = self._apply_protocol
 
     def _on_sb_ack(self):
         # the client acks login only after receiving SetCompression +
@@ -461,6 +521,23 @@ class ConnectionParser:
         # clientbound config packets can only follow
         if self.cb_parser.state == "login":
             self.cb_parser.state = "config"
+
+    def _apply_protocol(self, proto):
+        """The handshake revealed the client's protocol: switch both state
+        machines to that protocol's verified id profile (ids moved between
+        generations -- see PROTOCOL_PROFILES). The handshake always precedes
+        any play traffic, so no packet is ever scored under the wrong
+        profile."""
+        profile, verified = profile_for(proto)
+        self.sb_parser.profile = profile
+        self.cb_parser.profile = profile
+        if not verified:
+            self.metas.append(
+                f"WARNING: protocol {proto} has no verified packet-id "
+                "profile (known: "
+                + ", ".join(str(k) for k in sorted(PROTOCOL_PROFILES))
+                + "); assuming the 1.21.x ids -- if play packets are not "
+                "scored, this server's version needs a profile")
 
     def feed(self, src_ip, sport, dst_ip, dport, seq, flags, payload):
         """Returns False when neither endpoint is the target port."""

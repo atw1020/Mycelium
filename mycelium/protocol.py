@@ -1,12 +1,19 @@
 """Minecraft clientbound block-change packet decoding.
 
 Two protocol generations are supported:
-  * 1.20.4 baseline (protocol 766): section header = 3x VarInt section coords.
-  * 1.21.x (MCHPRS 1.21.8, protocol 772): section header = 1 VarLong packed
-    section pos -- (cx & 0x3FFFFF)<<42 | (cz & 0x3FFFFF)<<20 | (cy & 0xFFFFF)
-    (22/22/20-bit fields),
-    chunk-index units -- verified against MCHPRS
-    crates/network/src/packets/clientbound.rs (CUpdateSectionBlocks).
+  * 1.20.4 (MCHPRS_IO, protocol 765): section header = FIXED 8-byte
+    big-endian packed section pos (same 22/22/20-bit packing as 1.21.x),
+    entries = VarLong (state<<12 | x<<8 | z<<4 | y) -- verified against the
+    MCHPRS_IO source (CUpdateSectionBlocks) AND a real Replay Mod capture of
+    that server (lever/torch/wire updates at the AND-gate positions decode
+    exactly, end-of-payload exact). Block packet ids on 765: block_update
+    0x09, block_entity_data 0x07, section_blocks_update 0x47 -- resolved
+    from the blockdata table, never hardcoded (see block_packet_ids).
+  * 1.21.x (MCHPRS 1.21.8, protocol 772): same fixed-long section header
+    (MCHPRS writes write_long; vanilla 1.21.8 client recordings agree),
+    ids 0x06/0x08/0x4d.
+    The older 1.19.3-1.20.1 layout (3x VarInt section coords + shift32
+    entries, per MC-258163) remains decodable via --section-layout shift32.
     Block-position packing (block_update / block_entity_data) is unchanged
     between the two: (x & 0x3FFFFFF)<<38 | (z & 0x3FFFFFF)<<12 | (y & 0xFFF).
 
@@ -23,9 +30,38 @@ chunk-pos header above. --section-layout auto picks by the table's protocol
 """
 from .flashback import read_varint, read_varlong
 
+# Block packet ids move between protocol generations (1.20.4/765 uses
+# 0x07/0x09/0x47; 1.21.8/772 uses 6/8/0x4d), so they are resolved per-table
+# by NAME via block_packet_ids(). The constants below are the 1.21.x values,
+# used only as a fallback for tables that lack the names.
 PACKET_BLOCK_ENTITY_DATA = 6
 PACKET_BLOCK_UPDATE = 8
 PACKET_SECTION_BLOCKS_UPDATE = 77
+
+_BLOCK_ID_ALIASES = {
+    "block_update": ("block_update", "update_block"),
+    "section_blocks_update": ("section_blocks_update", "update_section_blocks"),
+    "block_entity_data": ("block_entity_data",),
+}
+
+
+def block_packet_ids(table):
+    """(block_update, section_blocks_update, block_entity_data) wire ids for
+    this table's protocol, resolved by name from the table's packet_ids;
+    falls back to the 1.21.x constants when a name is missing."""
+    by_name = {}
+    for name, pid in (table.get("packet_ids") or {}).items():
+        by_name.setdefault(name.rsplit(":", 1)[-1], pid)
+
+    def lookup(kind, default):
+        for alias in _BLOCK_ID_ALIASES[kind]:
+            if alias in by_name:
+                return by_name[alias]
+        return default
+
+    return (lookup("block_update", PACKET_BLOCK_UPDATE),
+            lookup("section_blocks_update", PACKET_SECTION_BLOCKS_UPDATE),
+            lookup("block_entity_data", PACKET_BLOCK_ENTITY_DATA))
 
 
 def unpack_pos_packed64(v):
@@ -134,6 +170,7 @@ def decode_packet(payload, table, packet_ids_included="auto", section_layout="au
     except ValueError:
         max_state = 1 << 20
 
+    block_update_id, section_id, be_data_id = block_packet_ids(table)
     candidates = []
     if packet_ids_included in ("auto", "yes"):
         candidates.append(True)
@@ -155,20 +192,24 @@ def decode_packet(payload, table, packet_ids_included="auto", section_layout="au
             pos = 0
             pid, pos = (read_varint(payload, pos) if with_id else (None, 0))
             if with_id and pid not in known_ids and pid not in (
-                PACKET_BLOCK_UPDATE, PACKET_SECTION_BLOCKS_UPDATE, PACKET_BLOCK_ENTITY_DATA
+                block_update_id, section_id, be_data_id
             ):
                 raise ValueError(f"unknown packet id {pid}")
-            if pid == PACKET_BLOCK_UPDATE or (pid is None and not with_id):
+            if pid == block_update_id or (pid is None and not with_id):
                 if len(payload) < pos + 8:
                     raise ValueError("short block_update payload")
                 v = int.from_bytes(payload[pos:pos + 8], "big", signed=True)
                 x, y, z = unpack_pos_packed64(v)
                 state, _ = read_varint(payload, pos + 8)
                 return [((x, y, z), state)]
-            if pid == PACKET_SECTION_BLOCKS_UPDATE:
+            if pid == section_id:
                 if section_layout == "auto":
+                    # 1.20.4 (765) uses the fixed-long header too (verified
+                    # against MCHPRS_IO source + a real capture), so fixpos
+                    # goes first there as well; shift32/shift12 remain for
+                    # older 1.19.3-1.20.1 tables/recordings.
                     layouts = (["v1218_fixpos", "v1218", "shift12"] if protocol >= 772
-                               else ["shift32", "shift12"])
+                               else ["v1218_fixpos", "shift32", "shift12", "v1218"])
                 else:
                     layouts = [section_layout]
                 last = None
@@ -178,7 +219,7 @@ def decode_packet(payload, table, packet_ids_included="auto", section_layout="au
                     except ValueError as e:
                         last = e
                 raise last
-            if pid == PACKET_BLOCK_ENTITY_DATA:
+            if pid == be_data_id:
                 if len(payload) < pos + 8:
                     raise ValueError("short block_entity_data payload")
                 v = int.from_bytes(payload[pos:pos + 8], "big", signed=True)
